@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import warnings
 from pathlib import Path
 from unittest.mock import patch
 
@@ -422,6 +423,188 @@ class RequiredFiguresTests(unittest.TestCase):
             self.assertIsNone(result)
             self.assertFalse((out_dir / "fig_training_curves.png").exists())
 
+    def test_compare_all_baselines_cli_and_fail_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = _build_synthetic_workspace(root)
+            out_dir = root / "out_all_baselines"
+
+            # Canonical YAML configs exist and declare the expected architectures.
+            expected_cfg_arches = {
+                "configs/baseline_segformer.yaml": "segformer",
+                "configs/baseline_swin_unet.yaml": "swin_unet",
+                "configs/baseline_transunet.yaml": "transunet",
+            }
+            for rel_path, expected_arch in expected_cfg_arches.items():
+                loaded_cfg = yaml.safe_load(Path(rel_path).read_text(encoding="utf-8"))
+                self.assertEqual(loaded_cfg["model"]["architecture"], expected_arch)
+
+            class _TinySegStub(torch.nn.Module):
+                def __init__(self, arch: str):
+                    super().__init__()
+                    self.arch = arch
+                    self.conv = torch.nn.Conv2d(1, 4, kernel_size=3, padding=1)
+
+                def forward(self, x: torch.Tensor) -> torch.Tensor:
+                    return self.conv(x)
+
+            def _make_stub_config(arch: str) -> Path:
+                cfg_path = root / f"baseline_{arch}.yaml"
+                cfg = {
+                    "experiment_name": f"baseline_{arch}",
+                    "data": {"num_classes": 4},
+                    "model": {"architecture": arch, "in_channels": 1, "num_classes": 4, "pretrained": True},
+                }
+                cfg_path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+                return cfg_path
+
+            seg_cfg_path = _make_stub_config("segformer")
+            swin_cfg_path = _make_stub_config("swin_unet")
+            trans_cfg_path = _make_stub_config("transunet")
+
+            orig_build = qr.build_model_from_config
+
+            def _patched_build(cfg: dict, device: torch.device) -> torch.nn.Module:
+                arch = cfg.get("model", {}).get("architecture", "2d_unet")
+                if arch in ("segformer", "swin_unet", "transunet"):
+                    # Ensure offline weight loading disabled external pretrained downloads.
+                    self.assertFalse(cfg["model"].get("pretrained", True))
+                    return _TinySegStub(arch).to(device)
+                return orig_build(cfg, device)
+
+            # 1. Fail-closed when required baseline checkpoints are absent.
+            dataset = ACDCSegDataset(
+                str(env["processed_dir"]), str(env["test_split"]), transform=get_val_transforms()
+            )
+            with patch.object(qr, "CANONICAL_TEST_SPLIT", env["test_split"]):
+                with self.assertRaises(FileNotFoundError):
+                    qr.generate_all_baselines_comparison(
+                        config=env["exp_cfg"],
+                        dataset=dataset,
+                        device=torch.device("cpu"),
+                        output_dir=out_dir,
+                        checkpoint_dir_override=str(env["ckpt_dir"]),
+                        config_overrides={
+                            "segformer": str(seg_cfg_path),
+                            "swin_unet": str(swin_cfg_path),
+                            "transunet": str(trans_cfg_path),
+                        },
+                    )
+
+            # Create synthetic trained checkpoints using canonical Kaggle-compatible layouts.
+            ckpt_root = root / "checkpoints"
+            baseline_entries = [
+                ("segformer", ckpt_root / "baseline_segformer_full_20261018" / "baseline_segformer_full_20261018_best.pth", "baseline_segformer_full_20261018"),
+                ("swin_unet", ckpt_root / "baseline_swin_unet" / "baseline_swin_unet_best.pth", "baseline_swin_unet"),
+                ("transunet", ckpt_root / "transunet_full" / "baseline_transunet_full_best.pth", "baseline_transunet_full"),
+            ]
+            for seed_offset, (arch, ckpt_file, exp_name) in enumerate(baseline_entries, start=1):
+                torch.manual_seed(100 + seed_offset)
+                stub = _TinySegStub(arch)
+                ckpt_file.parent.mkdir(parents=True, exist_ok=True)
+                torch.save({"model_state_dict": stub.state_dict(), "experiment_name": exp_name}, ckpt_file)
+
+            # Provenance mismatch on a baseline checkpoint must fail closed.
+            bad_seg_ckpt = ckpt_root / "bad_segformer_best.pth"
+            torch.save(
+                {"model_state_dict": _TinySegStub("segformer").state_dict(), "experiment_name": "wrong_run"},
+                bad_seg_ckpt,
+            )
+            with self.assertRaises(ValueError):
+                qr._load_baseline_model_for_comparison(
+                    spec=qr.ALL_BASELINES_SPECS[1],
+                    base_config=env["exp_cfg"],
+                    checkpoint_path=bad_seg_ckpt,
+                    device=torch.device("cpu"),
+                    config_override=str(seg_cfg_path),
+                )
+
+            # 2. Run CLI --compare-all-baselines without MedSAM -> skips MedSAM with warning, writes 7-col figure.
+            argv_no_medsam = [
+                "generate_qualitative_results.py",
+                "--compare-all-baselines",
+                "--config", str(env["exp_cfg_path"]),
+                "--processed-dir", str(env["processed_dir"]),
+                "--checkpoint-dir", str(env["ckpt_dir"]),
+                "--segformer-config", str(seg_cfg_path),
+                "--swin-unet-config", str(swin_cfg_path),
+                "--transunet-config", str(trans_cfg_path),
+                "--medsam-checkpoint", str(root / "missing_medsam_vit_b.pth"),
+                "--medsam-decoder-checkpoint", str(root / "missing_best_decoder.pt"),
+                "--output-dir", str(out_dir),
+                "--device", "cpu",
+            ]
+            with (
+                patch.object(qr, "CANONICAL_TEST_SPLIT", env["test_split"]),
+                patch.object(qr, "build_model_from_config", side_effect=_patched_build),
+                patch.object(sys, "argv", argv_no_medsam),
+                warnings.catch_warnings(record=True) as caught_warnings,
+            ):
+                warnings.simplefilter("always")
+                qr.main()
+
+            self.assertTrue(
+                any("Skipping MedSAM (Fine-Tuned)" in str(w.message) for w in caught_warnings),
+                "Expected clear warning when MedSAM checkpoints are missing.",
+            )
+            out_png = out_dir / "fig_all_baselines_comparison.png"
+            self.assertTrue(out_png.exists() and out_png.stat().st_size > 1024)
+            img_no_medsam = mpimg.imread(out_png)
+            self.assertEqual(img_no_medsam.ndim, 3)
+            from PIL import Image
+            with Image.open(out_png) as pil_img:
+                dpi = pil_img.info.get("dpi")
+                self.assertIsNotNone(dpi)
+                self.assertAlmostEqual(float(dpi[0]), 300.0, delta=1.0)
+
+            # 3. Run with optional MedSAM (Fine-Tuned) available -> produces wider 8-col figure.
+            class _MockSamContainer(torch.nn.Module):
+                def __init__(self):
+                    super().__init__()
+                    self.mask_decoder = torch.nn.Conv2d(1, 4, kernel_size=3, padding=1)
+
+            class _MockMedSAMSegmenter(torch.nn.Module):
+                def __init__(self):
+                    super().__init__()
+                    self.sam = _MockSamContainer()
+
+                def forward(self, x: torch.Tensor) -> torch.Tensor:
+                    return self.sam.mask_decoder(x)
+
+            medsam_base = root / "medsam_vit_b.pth"
+            medsam_dec = root / "best_decoder.pt"
+            medsam_base.write_bytes(b"mock-base")
+            torch.manual_seed(777)
+            torch.save({"mask_decoder": _MockSamContainer().mask_decoder.state_dict()}, medsam_dec)
+
+            out_dir_medsam = root / "out_all_baselines_medsam"
+            argv_with_medsam = [
+                "generate_qualitative_results.py",
+                "--compare-all-baselines",
+                "--config", str(env["exp_cfg_path"]),
+                "--processed-dir", str(env["processed_dir"]),
+                "--checkpoint-dir", str(env["ckpt_dir"]),
+                "--segformer-config", str(seg_cfg_path),
+                "--swin-unet-config", str(swin_cfg_path),
+                "--transunet-config", str(trans_cfg_path),
+                "--medsam-checkpoint", str(medsam_base),
+                "--medsam-decoder-checkpoint", str(medsam_dec),
+                "--output-dir", str(out_dir_medsam),
+                "--device", "cpu",
+            ]
+            with (
+                patch.object(qr, "CANONICAL_TEST_SPLIT", env["test_split"]),
+                patch.object(qr, "build_model_from_config", side_effect=_patched_build),
+                patch.object(qr, "build_medsam", return_value=_MockMedSAMSegmenter()),
+                patch.object(sys, "argv", argv_with_medsam),
+            ):
+                qr.main()
+
+            out_png_medsam = out_dir_medsam / "fig_all_baselines_comparison.png"
+            self.assertTrue(out_png_medsam.exists() and out_png_medsam.stat().st_size > 1024)
+            img_with_medsam = mpimg.imread(out_png_medsam)
+            self.assertGreater(img_with_medsam.shape[1], img_no_medsam.shape[1])
+
     def test_cli_help_flags(self):
         for script in ["src/generate_qualitative_results.py", "src/visualize_required_figures.py"]:
             proc = subprocess.run(
@@ -431,6 +614,8 @@ class RequiredFiguresTests(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(proc.returncode, 0, msg=f"{script} --help failed:\n{proc.stderr}")
+            if script.endswith("generate_qualitative_results.py"):
+                self.assertIn("--compare-all-baselines", proc.stdout)
 
 
 if __name__ == "__main__":
