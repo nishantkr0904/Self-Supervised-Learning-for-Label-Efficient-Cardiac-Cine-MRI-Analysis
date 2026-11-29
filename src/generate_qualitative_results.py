@@ -119,7 +119,7 @@ ALL_BASELINES_SPECS: Tuple[BaselineComparisonSpec, ...] = (
     ),
     BaselineComparisonSpec(
         key="segformer",
-        header="SegFormer\n(MiT-B0)",
+        header="SegFormer",
         config_path="configs/baseline_segformer.yaml",
         expected_architecture="segformer",
         allowed_run_ids=(
@@ -138,7 +138,7 @@ ALL_BASELINES_SPECS: Tuple[BaselineComparisonSpec, ...] = (
     ),
     BaselineComparisonSpec(
         key="swin_unet",
-        header="Swin-Unet\n(Swin-Tiny)",
+        header="Swin-Unet",
         config_path="configs/baseline_swin_unet.yaml",
         expected_architecture="swin_unet",
         allowed_run_ids=("baseline_swin_unet", "baseline_swin_unet_full"),
@@ -152,7 +152,7 @@ ALL_BASELINES_SPECS: Tuple[BaselineComparisonSpec, ...] = (
     ),
     BaselineComparisonSpec(
         key="transunet",
-        header="TransUNet\n(R50\u2013ViT-B/16)",
+        header="TransUNet",
         config_path="configs/baseline_transunet.yaml",
         expected_architecture="transunet",
         allowed_run_ids=(
@@ -171,7 +171,7 @@ ALL_BASELINES_SPECS: Tuple[BaselineComparisonSpec, ...] = (
     ),
     BaselineComparisonSpec(
         key="cinemo_net",
-        header="CineMo-Net\n(Proposed)",
+        header="CineMo-Net",
         config_path=None,
         expected_architecture="2d_unet",
         allowed_run_ids=("full_pipeline_100pct_seed42",),
@@ -978,22 +978,28 @@ def generate_all_baselines_comparison(
             )
         )
 
+    def _append_spec_predictions(specs: Sequence[BaselineComparisonSpec]) -> None:
+        for spec in specs:
+            model = _load_baseline_model_for_comparison(
+                spec=spec,
+                base_config=config,
+                checkpoint_path=resolved_ckpts[spec.key],
+                device=device,
+                config_override=cfg_ovr.get(spec.key),
+            )
+            preds_map = predict_indices(model, dataset, example_indices, device)
+            model_columns.append(
+                (spec.key, spec.header, [preds_map[i] for i in example_indices])
+            )
+            del model
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+
     model_columns: List[Tuple[str, str, List[np.ndarray]]] = []
-    for spec in ALL_BASELINES_SPECS:
-        model = _load_baseline_model_for_comparison(
-            spec=spec,
-            base_config=config,
-            checkpoint_path=resolved_ckpts[spec.key],
-            device=device,
-            config_override=cfg_ovr.get(spec.key),
-        )
-        preds_map = predict_indices(model, dataset, example_indices, device)
-        model_columns.append(
-            (spec.key, spec.header, [preds_map[i] for i in example_indices])
-        )
-        del model
-        if device.type == "cuda":
-            torch.cuda.empty_cache()
+    baseline_specs = [s for s in ALL_BASELINES_SPECS if s.key != "cinemo_net"]
+    cinemo_specs = [s for s in ALL_BASELINES_SPECS if s.key == "cinemo_net"]
+
+    _append_spec_predictions(baseline_specs)
 
     medsam_model = _try_load_medsam_finetuned(
         device=device,
@@ -1008,7 +1014,7 @@ def generate_all_baselines_comparison(
             model_columns.append(
                 (
                     "medsam_finetuned",
-                    "MedSAM\n(Fine-Tuned)",
+                    "MedSAM",
                     [medsam_preds[i] for i in example_indices],
                 )
             )
@@ -1021,10 +1027,12 @@ def generate_all_baselines_comparison(
             if device.type == "cuda":
                 torch.cuda.empty_cache()
 
+    _append_spec_predictions(cinemo_specs)
+
     n_rows = len(samples_meta)
     n_cols = 2 + len(model_columns)
     fig_w = 2.15 * n_cols + 1.35
-    top_margin_in = 1.00
+    top_margin_in = 0.85
     bot_margin_in = 0.40
     fig_h = 2.35 * n_rows + top_margin_in + bot_margin_in
     top_frac = 1.0 - (top_margin_in / fig_h)

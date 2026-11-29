@@ -561,15 +561,33 @@ class RequiredFiguresTests(unittest.TestCase):
                 "--output-dir", str(out_dir),
                 "--device", "cpu",
             ]
+            self.assertEqual(
+                [s.header for s in qr.ALL_BASELINES_SPECS],
+                ["Supervised U-Net", "SegFormer", "Swin-Unet", "TransUNet", "CineMo-Net"],
+            )
+
+            captured_headers = []
+            orig_savefig = qr.plt.Figure.savefig
+
+            def _capture_headers_savefig(fig_self, *args, **kwargs):
+                captured_headers.append([ax.get_title() for ax in fig_self.axes if ax.get_title()])
+                return orig_savefig(fig_self, *args, **kwargs)
+
             with (
                 patch.object(qr, "CANONICAL_TEST_SPLIT", env["test_split"]),
                 patch.object(qr, "build_model_from_config", side_effect=_patched_build),
                 patch.object(qr.plt.Figure, "suptitle", side_effect=AssertionError("suptitle must be omitted")),
+                patch.object(qr.plt.Figure, "savefig", new=_capture_headers_savefig),
                 patch.object(sys, "argv", argv_no_medsam),
                 warnings.catch_warnings(record=True) as caught_warnings,
             ):
                 warnings.simplefilter("always")
                 qr.main()
+
+            self.assertEqual(
+                captured_headers[-1],
+                ["Input MRI", "Ground Truth", "Supervised U-Net", "SegFormer", "Swin-Unet", "TransUNet", "CineMo-Net"],
+            )
 
             self.assertTrue(
                 any("Skipping MedSAM (Fine-Tuned)" in str(w.message) for w in caught_warnings),
@@ -624,9 +642,24 @@ class RequiredFiguresTests(unittest.TestCase):
                 patch.object(qr, "CANONICAL_TEST_SPLIT", env["test_split"]),
                 patch.object(qr, "build_model_from_config", side_effect=_patched_build),
                 patch.object(qr, "build_medsam", return_value=_MockMedSAMSegmenter()),
+                patch.object(qr.plt.Figure, "savefig", new=_capture_headers_savefig),
                 patch.object(sys, "argv", argv_with_medsam),
             ):
                 qr.main()
+
+            self.assertEqual(
+                captured_headers[-1],
+                [
+                    "Input MRI",
+                    "Ground Truth",
+                    "Supervised U-Net",
+                    "SegFormer",
+                    "Swin-Unet",
+                    "TransUNet",
+                    "MedSAM",
+                    "CineMo-Net",
+                ],
+            )
 
             out_png_medsam = out_dir_medsam / "fig_all_baselines_comparison.png"
             self.assertTrue(out_png_medsam.exists() and out_png_medsam.stat().st_size > 1024)
