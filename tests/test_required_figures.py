@@ -429,6 +429,20 @@ class RequiredFiguresTests(unittest.TestCase):
             env = _build_synthetic_workspace(root)
             out_dir = root / "out_all_baselines"
 
+            # Verify Figure 6-matching class palette and equal ED/ES row selection.
+            self.assertEqual(
+                qr.COMPARE_CLASS_PALETTE,
+                ("#000000", "#E41A1C", "#2CA02C", "#1F77B4"),
+            )
+            self.assertEqual(
+                qr.CLASS_LEGEND_ITEMS,
+                (
+                    ("LV Cavity (1)", "#E41A1C"),
+                    ("Myocardium (2)", "#2CA02C"),
+                    ("RV Cavity (3)", "#1F77B4"),
+                ),
+            )
+
             # Canonical YAML configs exist and declare the expected architectures.
             expected_cfg_arches = {
                 "configs/baseline_segformer.yaml": "segformer",
@@ -475,6 +489,19 @@ class RequiredFiguresTests(unittest.TestCase):
             # 1. Fail-closed when required baseline checkpoints are absent.
             dataset = ACDCSegDataset(
                 str(env["processed_dir"]), str(env["test_split"]), transform=get_val_transforms()
+            )
+            selected_compare = qr.select_compare_examples(dataset)
+            self.assertEqual(
+                [
+                    (str(dataset[i]["patient_id"]), str(dataset[i]["phase"]), int(dataset[i]["slice_idx"]))
+                    for i in selected_compare
+                ],
+                [
+                    ("patient003", "ED", 1),
+                    ("patient003", "ES", 1),
+                    ("patient004", "ED", 1),
+                    ("patient004", "ES", 1),
+                ],
             )
             with patch.object(qr, "CANONICAL_TEST_SPLIT", env["test_split"]):
                 with self.assertRaises(FileNotFoundError):
@@ -537,6 +564,7 @@ class RequiredFiguresTests(unittest.TestCase):
             with (
                 patch.object(qr, "CANONICAL_TEST_SPLIT", env["test_split"]),
                 patch.object(qr, "build_model_from_config", side_effect=_patched_build),
+                patch.object(qr.plt.Figure, "suptitle", side_effect=AssertionError("suptitle must be omitted")),
                 patch.object(sys, "argv", argv_no_medsam),
                 warnings.catch_warnings(record=True) as caught_warnings,
             ):

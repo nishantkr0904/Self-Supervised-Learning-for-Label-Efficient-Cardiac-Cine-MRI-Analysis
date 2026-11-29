@@ -71,14 +71,14 @@ LEGACY_SUPERVISED_QUALITATIVE_ALLOWLIST = LEGACY_QUALITATIVE_ALLOWLIST
 # Discrete mask colors: 0 background (black), 1 LV red, 2 myocardium green, 3 RV blue.
 MASK_CMAP = ListedColormap(["black", "#e41a1c", "#4daf4a", "#377eb8"])
 
-# Colorblind-friendly Okabe-Ito overlay palette for multi-baseline comparisons:
-# 0 background, 1 LV sky blue, 2 MYO amber/orange, 3 RV reddish-purple.
-COLORBLIND_CLASS_PALETTE = ("#000000", "#56B4E9", "#E69F00", "#CC79A7")
-COLORBLIND_MASK_CMAP = ListedColormap(list(COLORBLIND_CLASS_PALETTE))
+# Discrete overlay palette for --compare-all-baselines matching Figure 6:
+# 0 background (black), 1 LV cavity red, 2 myocardium green, 3 RV cavity blue.
+COMPARE_CLASS_PALETTE = ("#000000", "#E41A1C", "#2CA02C", "#1F77B4")
+COMPARE_MASK_CMAP = ListedColormap(list(COMPARE_CLASS_PALETTE))
 CLASS_LEGEND_ITEMS: Tuple[Tuple[str, str], ...] = (
-    ("LV Cavity (1)", "#56B4E9"),
-    ("Myocardium (2)", "#E69F00"),
-    ("RV Cavity (3)", "#CC79A7"),
+    ("LV Cavity (1)", "#E41A1C"),
+    ("Myocardium (2)", "#2CA02C"),
+    ("RV Cavity (3)", "#1F77B4"),
 )
 
 # Deterministic example selection: sorted patient IDs at these positions,
@@ -304,26 +304,91 @@ def select_examples(dataset: ACDCSegDataset) -> list:
     return [_median_foreground_index(dataset, by_patient[pid]) for pid in chosen_pids]
 
 
+def _select_patient_ed_es_pair(
+    dataset: ACDCSegDataset,
+    patient_indices: Sequence[int],
+) -> List[int]:
+    """Select one mid-ventricular ED slice and one mid-ventricular ES slice for a patient."""
+    ed_indices: List[int] = []
+    es_indices: List[int] = []
+    by_slice_phase: Dict[Tuple[int, str], int] = {}
+
+    for i in patient_indices:
+        sample = dataset[i]
+        phase = str(sample.get("phase", "")).strip().upper()
+        s_idx = int(sample["slice_idx"])
+        if phase == "ED":
+            ed_indices.append(i)
+            by_slice_phase[(s_idx, "ED")] = i
+        elif phase == "ES":
+            es_indices.append(i)
+            by_slice_phase[(s_idx, "ES")] = i
+
+    if not ed_indices or not es_indices:
+        # Fallback if phase metadata is absent: group by lowest vs highest frame_idx.
+        frames = sorted({int(dataset[i]["frame_idx"]) for i in patient_indices})
+        if len(frames) >= 2:
+            ed_frame, es_frame = frames[0], frames[-1]
+            ed_indices = [i for i in patient_indices if int(dataset[i]["frame_idx"]) == ed_frame]
+            es_indices = [i for i in patient_indices if int(dataset[i]["frame_idx"]) == es_frame]
+            by_slice_phase = {}
+            for i in ed_indices:
+                by_slice_phase[(int(dataset[i]["slice_idx"]), "ED")] = i
+            for i in es_indices:
+                by_slice_phase[(int(dataset[i]["slice_idx"]), "ES")] = i
+
+    if ed_indices and es_indices:
+        common_fg_slices = sorted(
+            s_idx
+            for s_idx in (
+                {int(dataset[i]["slice_idx"]) for i in ed_indices}
+                & {int(dataset[i]["slice_idx"]) for i in es_indices}
+            )
+            if bool((dataset[by_slice_phase[(s_idx, "ED")]]["mask"] > 0).any())
+            and bool((dataset[by_slice_phase[(s_idx, "ES")]]["mask"] > 0).any())
+        )
+        if common_fg_slices:
+            mid_slice = common_fg_slices[len(common_fg_slices) // 2]
+            return [by_slice_phase[(mid_slice, "ED")], by_slice_phase[(mid_slice, "ES")]]
+        return [
+            _median_foreground_index(dataset, ed_indices),
+            _median_foreground_index(dataset, es_indices),
+        ]
+
+    return [_median_foreground_index(dataset, patient_indices)]
+
+
 def select_compare_examples(
     dataset: ACDCSegDataset,
     patient_ids: Optional[Sequence[str]] = None,
 ) -> List[int]:
-    """Select deterministic representative test slices for --compare-all-baselines."""
-    if not patient_ids:
-        return select_examples(dataset)
-
+    """Select paired mid-ventricular ED and ES test slices for --compare-all-baselines."""
     by_patient: Dict[str, List[int]] = {}
     for idx in range(len(dataset)):
         sample = dataset[idx]
         by_patient.setdefault(str(sample["patient_id"]), []).append(idx)
 
-    missing = [pid for pid in patient_ids if pid not in by_patient]
-    if missing:
-        raise ValueError(
-            f"Requested patient ID(s) not found in test dataset: {missing}. "
-            f"Available: {sorted(by_patient)}"
-        )
-    return [_median_foreground_index(dataset, by_patient[pid]) for pid in patient_ids]
+    if not patient_ids:
+        sorted_pids = sorted(by_patient)
+        if not sorted_pids:
+            return []
+        if len(sorted_pids) >= max(EXAMPLE_PATIENT_POSITIONS) + 1:
+            chosen_pids = [sorted_pids[i] for i in EXAMPLE_PATIENT_POSITIONS]
+        else:
+            chosen_pids = list(dict.fromkeys([sorted_pids[0], sorted_pids[-1]]))
+    else:
+        missing = [pid for pid in patient_ids if pid not in by_patient]
+        if missing:
+            raise ValueError(
+                f"Requested patient ID(s) not found in test dataset: {missing}. "
+                f"Available: {sorted(by_patient)}"
+            )
+        chosen_pids = list(patient_ids)
+
+    selected: List[int] = []
+    for pid in chosen_pids:
+        selected.extend(_select_patient_ed_es_pair(dataset, by_patient[pid]))
+    return selected
 
 
 @torch.no_grad()
@@ -851,7 +916,7 @@ def _plot_overlay_panel(
     mask: Optional[np.ndarray],
     vmin: float,
     vmax: float,
-    cmap: ListedColormap = COLORBLIND_MASK_CMAP,
+    cmap: ListedColormap = COMPARE_MASK_CMAP,
     alpha: float = 0.62,
 ) -> None:
     """Render grayscale MRI slice with an optional transparent class-mask overlay."""
@@ -959,7 +1024,7 @@ def generate_all_baselines_comparison(
     n_rows = len(samples_meta)
     n_cols = 2 + len(model_columns)
     fig_w = 2.15 * n_cols + 1.35
-    top_margin_in = 1.40
+    top_margin_in = 1.00
     bot_margin_in = 0.40
     fig_h = 2.35 * n_rows + top_margin_in + bot_margin_in
     top_frac = 1.0 - (top_margin_in / fig_h)
@@ -998,13 +1063,13 @@ def generate_all_baselines_comparison(
             fontweight="bold",
         )
 
-        _plot_overlay_panel(row_axes[1], img, gt, vmin, vmax, cmap=COLORBLIND_MASK_CMAP)
+        _plot_overlay_panel(row_axes[1], img, gt, vmin, vmax, cmap=COMPARE_MASK_CMAP)
 
         for col_offset, (key, _hdr, pred_list) in enumerate(model_columns):
             pred = pred_list[row_idx]
             dice = _compute_slice_dice(pred, gt)
             ax = row_axes[2 + col_offset]
-            _plot_overlay_panel(ax, img, pred, vmin, vmax, cmap=COLORBLIND_MASK_CMAP)
+            _plot_overlay_panel(ax, img, pred, vmin, vmax, cmap=COMPARE_MASK_CMAP)
             ax.set_xlabel(
                 f"Dice: {dice:.3f}",
                 fontsize=8.8,
@@ -1025,16 +1090,10 @@ def generate_all_baselines_comparison(
         Patch(facecolor=hex_color, edgecolor="#222222", linewidth=0.6, alpha=0.85, label=name)
         for name, hex_color in CLASS_LEGEND_ITEMS
     ]
-    fig.suptitle(
-        "Qualitative Comparison Across 100%-Label Baselines and CineMo-Net (ACDC Test Cohort)",
-        fontsize=12.5,
-        fontweight="bold",
-        y=1.0 - (0.28 / fig_h),
-    )
     fig.legend(
         handles=legend_handles,
         loc="upper center",
-        bbox_to_anchor=(0.54, 1.0 - (0.58 / fig_h)),
+        bbox_to_anchor=(0.54, 1.0 - (0.06 / fig_h)),
         ncol=len(CLASS_LEGEND_ITEMS),
         frameon=True,
         facecolor="white",
