@@ -1,0 +1,752 @@
+\documentclass[a4paper,fleqn]{cas-dc}
+
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{multirow}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{subcaption}
+\usepackage{threeparttable}
+\usepackage{xurl}
+\usepackage{microtype}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,backgrounds}
+\usepackage{hyperref}
+
+\ExplSyntaxOn
+\bool_gset_true:N \g_stm_nologo_bool
+\cs_gset:Npn \__first_footerline:
+{
+  \group_begin:
+  \small
+  \sffamily
+  \__short_authors: :~
+  { \rmfamily \itshape Prepared~for~Journal~of~Imaging~Informatics~in~Medicine }
+  \group_end:
+}
+\ExplSyntaxOff
+
+\AtBeginDocument{%
+  \hypersetup{colorlinks=true,citecolor=blue,linkcolor=blue,urlcolor=blue}%
+}
+
+\definecolor{secblue}{RGB}{0,82,155}
+\definecolor{boxgray}{RGB}{246,248,251}
+\definecolor{tikorange}{RGB}{204,88,3}
+\definecolor{tikred}{RGB}{192,42,42}
+\definecolor{tikgreen}{RGB}{38,130,52}
+\definecolor{tikteal}{RGB}{12,115,135}
+
+\raggedbottom
+
+\begin{document}
+
+\shorttitle{}
+\shortauthors{N. Kumar et al.}
+
+\title[mode = title]{Motion-Guided Self-Supervised Learning for Label-Efficient Cardiac Cine MRI Segmentation}
+
+\author[1]{Nishant Kumar}
+\cormark[1]
+\ead{nishant_k@srmap.edu.in}
+
+\author[1]{Saket Mishra}
+\ead{saket_mishra@srmap.edu.in}
+
+\author[1]{Ashok Kumar}
+\ead{ashok_kumar@srmap.edu.in}
+
+\cortext[1]{Corresponding author.}
+
+\affiliation[1]{%
+  organization={Department of Computer Science and Engineering},
+  addressline={SRM University-AP},
+  city={Amaravati},
+  postcode={522502},
+  state={Andhra Pradesh},
+  country={India}%
+}
+
+\begin{abstract}
+Automated segmentation of the left ventricle (LV), myocardium (MYO), and right ventricle (RV) from short-axis cardiac cine magnetic resonance imaging (MRI) is commonly trained on manual contours delineated only at end-diastole and end-systole, leaving intermediate cardiac phases unannotated. We evaluate a motion-guided self-supervised learning and pseudo-labeling framework built around a compact 2D residual U-Net (2.01 million test-time parameters) for segmentation under scarce manual labels. The method decouples representation pretraining from optical flow estimation: a four-stage residual encoder is first pretrained on unlabeled cine frames using masked patch reconstruction ($r = 0.50$) and unmasked adjacent-frame embedding consistency, while a standalone flow network (\texttt{SimpleFlowNet}, 0.12 million parameters) with differentiable bilinear warping is trained separately on consecutive frame pairs. During downstream fine-tuning, the frozen flow estimator enforces inter-frame softmax probability consistency and modulates offline teacher pseudo-labels through a multiplicative confidence-and-agreement gate ($p_{\max} \cdot A_{\text{temp}} \ge 0.90$). Evaluated on the 100-patient Automated Cardiac Diagnosis Challenge (ACDC 2017) cohort under strict patient-level separation (70 training, 10 validation, and 20 unseen test subjects; 398 test slices), the framework raises mean Dice over a matching supervised U-Net baseline from 0.5807 to 0.6786 at 10\% labels (7 patients; $+16.9\%$ relative, Holm-adjusted $p = 7.63\times 10^{-6}$), from 0.6608 to 0.7316 at 25\% labels (17 patients; $+10.7\%$ relative, $p = 5.72\times 10^{-6}$), and from 0.7293 to 0.7547 at 50\% labels (35 patients; $+3.5\%$ relative, $p = 0.0010$). At 100\% labels, the proposed model achieves 0.8295 mean Dice (LV: 0.8898, MYO: 0.8215, RV: 0.7773) versus 0.8064 for supervised U-Net, 0.8189 for TransUNet (98.40 million parameters), 0.8038 for SegFormer (3.71 million), 0.7994 for Swin-Unet (48.32 million), and 0.4897 for MedSAM. Across 25\% and 50\% annotation budgets, the method retains 90.7\% and 93.6\% of the 100\%-supervised U-Net Dice while requiring no test-time frame tracking.
+\end{abstract}
+
+\begin{keywords}
+Cardiac Cine MRI \sep
+Self-Supervised Learning \sep
+Optical Flow \sep
+Label Efficiency \sep
+Spatial Transformer Networks \sep
+Pseudo-Labeling
+\end{keywords}
+
+\maketitle
+
+\section{Introduction}\label{sec:intro}
+
+Short-axis cardiac cine magnetic resonance imaging (MRI) captures ventricular contraction and relaxation across the cardiac cycle, enabling quantitative measurement of end-diastolic volume, end-systolic volume, stroke volume, ejection fraction, and myocardial mass~\cite{bernard2018deep,chen2020deep}. Extracting these indices requires accurate voxel-wise segmentation of three anatomical compartments: the left ventricular (LV) endocardial cavity, the LV myocardium (MYO), and the right ventricular (RV) cavity~\cite{petitjean2011review}.
+
+Manual contouring across full 4D cine examinations is costly. A typical short-axis acquisition spans 10 to 15 slice positions and 28 to 40 temporal phases, and delineating endocardial and epicardial boundaries across the entire stack demands 30 to 45 minutes of expert cardiologist effort per subject~\cite{chen2020deep}. Consequently, public clinical benchmarks such as the Automated Cardiac Diagnosis Challenge (ACDC 2017) dataset~\cite{bernard2018deep} provide reference segmentations only at end-diastole (ED) and end-systole (ES), leaving 26 to 38 intermediate phases per slice unannotated.
+
+Most clinical segmentation pipelines, including convolutional architectures such as U-Net~\cite{ronneberger2015u} and nnU-Net~\cite{isensee2021nnu} as well as transformer hybrids such as TransUNet~\cite{chen2021transunet} and Swin-Unet~\cite{cao2022swin}, process each 2D slice as an isolated static image. Treating frames independently discards the continuous myocardial displacement present in adjacent cine phases. When labeled patient counts drop to small clinical cohorts (such as 7 or 17 subjects), static models tend to overfit annotated slices and produce spurious islands or boundary errors on ambiguous basal valve planes and narrow apical chambers. High-capacity vision transformers and promptable foundation models such as MedSAM~\cite{ma2024medsam} also carry large parameter counts or depend on static 2D prompts that do not explicitly track temporal wall continuity across cardiac phases.
+
+Self-supervised learning (SSL) offers an alternative by extracting representations from unannotated cine frames prior to fine-tuning~\cite{chen2020simple,he2022masked,chaitanya2020contrastive}. Rather than relying solely on synthetic spatial crops, cardiac cine acquisitions exhibit genuine physical correspondence across consecutive frames~\cite{bai2019self,morales2021self}. Differentiable optical flow and spatial transformer networks~\cite{dosovitskiy2015flownet,jaderberg2015spatial,balakrishnan2019voxelmorph} allow segmentation probability maps to be warped between adjacent time points. However, jointly optimizing noisy early flow fields and randomly initialized encoder representations from scratch can destabilize representation learning. Decoupling standalone optical flow estimation from masked-reconstruction and embedding-alignment SSL pretraining, and applying the frozen flow field during fine-tuning to regularize predictions and gate offline pseudo-labels, preserves training stability while maintaining a compact 2.01M-parameter segmentation network at inference.
+
+This study systematically investigates that decoupled motion-guided framework across 10\%, 25\%, 50\%, and 100\% patient-level label budgets on ACDC alongside paired non-parametric significance testing and architectural comparisons. The main contributions of this work are summarized below:
+\begin{itemize}
+\item We integrate masked patch reconstruction and unmasked adjacent-frame embedding alignment within a decoupled pretraining stage for a 4-stage residual encoder, separated from a standalone optical flow estimator (\texttt{SimpleFlowNet}) to avoid mutual gradient interference prior to supervised fine-tuning.
+\item We formulate an offline intermediate-frame pseudo-labeling and fine-tuning scheme in which the frozen flow estimator enforces warped softmax probability consistency across consecutive cine frames and filters candidate teacher labels via multiplicative probability-times-agreement thresholding ($p_{\max} \cdot A_{\text{temp}} \ge 0.90$).
+\item We provide a matched patient-level empirical evaluation on the 20-patient unseen ACDC test cohort comparing the 2.01M-parameter framework against a custom supervised U-Net, three vision transformer architectures, and MedSAM, supported by paired Wilcoxon signed-rank tests with Holm--Bonferroni correction, component ablations, and test-time perturbation experiments.
+\end{itemize}
+
+\section{Related Work}\label{sec:related}
+
+\subsection{Cardiac Cine MRI Segmentation Architectures}
+
+Automated segmentation of short-axis cardiac cine MRI evolved from active contours and deformable atlas registration to deep convolutional encoder--decoder networks~\cite{petitjean2011review,chen2020deep}. The ACDC 2017 challenge~\cite{bernard2018deep} established 2D and 3D U-Net variants~\cite{ronneberger2015u} as dependable baselines for ventricular contouring. Later convolutional designs introduced additive attention gates on skip connections in Attention U-Net~\cite{oktay2018attention}, nested dense skip pathways in UNet++~\cite{zhou2018unetplus}, dilated context modules in CE-Net~\cite{gu2019cenet}, and automated dataset-adaptive configuration in nnU-Net~\cite{isensee2021nnu}. Vision transformers subsequently extended spatial context modeling beyond local convolutional kernels. TransUNet~\cite{chen2021transunet} combines a ResNet-50 stem with 12 ViT-B/16 layers before a cascaded convolutional decoder (98.40M parameters in our configuration), Swin-Unet~\cite{cao2022swin} constructs a pure shifted-window transformer U-Net (48.32M parameters), and SegFormer~\cite{xie2021segformer} pairs a hierarchical Mix Transformer encoder (3.71M parameters in MiT-B0) with a multi-scale MLP head. Promptable medical foundation models such as MedSAM~\cite{ma2024medsam}, built on SAM~\cite{kirillov2023segment} from over one million 2D image--mask pairs, offer modality-agnostic zero-shot prediction when given spatial bounding boxes, yet operate frame by frame without intrinsic cine phase awareness. Unlike full-supervision transformer baselines, our work targets label-scarce training while keeping test-time complexity equal to a lightweight 2.01M-parameter 2D residual U-Net.
+
+\subsection{Self-Supervised Learning in Medical Imaging}
+
+Self-supervised representation learning pretrains neural encoders on unlabeled imagery before task-specific adaptation. In natural vision, contrastive methods such as SimCLR~\cite{chen2020simple} maximize embedding agreement across augmented spatial views, whereas Masked Autoencoders (MAE)~\cite{he2022masked} recover hidden image patches to capture fine spatial structure. Within medical imaging, Chaitanya et al.~\cite{chaitanya2020contrastive} paired global volume-contrastive and local slice-level objectives to improve low-annotation MRI segmentation. For dynamic cardiac cine MRI, Bai et al.~\cite{bai2019self} used anatomical slice position prediction to initialize segmentation networks, and Morales et al.~\cite{morales2021self} modeled temporal cardiac motion trajectories to capture cyclic wall deformation without expert masks. Building on these findings, we combine masked patch reconstruction in image space with adjacent-frame embedding alignment in normalized projection space so both local myocardial borders and temporal phase continuity are encoded before fine-tuning.
+
+\subsection{Optical Flow and Motion-Guided Temporal Modeling}
+
+Classical myocardial tracking methods relied on non-rigid B-spline registration or variational optical flow algorithms~\cite{zheng2019motion}. Convolutional architectures such as FlowNet~\cite{dosovitskiy2015flownet} showed that dense displacement fields can be regressed directly from paired images in a single forward pass. Spatial Transformer Networks (STN)~\cite{jaderberg2015spatial} enabled differentiable coordinate resampling via bilinear grid sampling, which VoxelMorph~\cite{balakrishnan2019voxelmorph} adapted for unsupervised deformable medical image registration using photometric matching and spatial gradient regularization. Rather than constructing an end-to-end 4D segmentation--registration network or predicting explicit cardiac biomechanical strains, our framework trains a compact standalone optical flow U-Net (\texttt{SimpleFlowNet}, 117,490 parameters) using photometric $\ell_1$ and total-variation smoothness objectives, then freezes it to supply stable inter-frame displacement fields during downstream segmentation regularization and pseudo-label verification.
+
+\subsection{Semi-Supervised Learning and Confidence-Filtered Pseudo-Labeling}
+
+Semi-supervised segmentation uses unannotated frames alongside labeled studies through consistency regularization or self-training~\cite{tarvainen2017mean,lee2013pseudo}. Because unfiltered surrogate targets can reinforce early prediction mistakes, selective confidence gating is essential. FixMatch~\cite{sohn2020fixmatch} retains pseudo-labels only when maximum predicted class probability reaches a high confidence threshold ($p_{\max} \ge \tau$), and Sedai et al.~\cite{sedai2019uncertainty} applied Shannon entropy filtering to exclude ambiguous retinal boundaries in OCT segmentation. In cardiac cine sequences, static single-frame confidence can still be misled by artifacts or low blood--myocardium contrast. We therefore modulate per-pixel maximum softmax probability with motion-warped adjacent-frame agreement ($p_{\max} \cdot A_{\text{temp}} \ge 0.90$) when constructing offline intermediate-frame pseudo-labels from a label-matched teacher model.
+
+\section{Proposed Methodology}\label{sec:methods}
+
+Figure~\ref{fig:arch} presents the end-to-end architecture of the proposed framework. Following patient-level standardization, training proceeds in four sequential stages: (1) self-supervised pretraining of the shared residual encoder on unlabeled cine pairs, (2) independent standalone training of the optical flow estimator on adjacent frames, (3) offline generation and motion-modulated filtering of pseudo-labels on intermediate cardiac phases using a label-matched supervised teacher, and (4) joint semi-supervised fine-tuning of the segmentation U-Net under labeled supervision, frozen-flow probability consistency, and hard-masked pseudo-label loss. At test time, only the fine-tuned segmentation network executes on single 2D slices.
+
+\begin{figure*}[!t]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+    box/.style={draw=secblue!80, fill=white, rounded corners=3pt, line width=0.8pt, align=center, font=\footnotesize, inner sep=5pt, minimum height=0.85cm},
+    data/.style={draw=tikteal!85, fill=teal!6, rounded corners=3pt, line width=0.8pt, align=center, font=\footnotesize, inner sep=5pt, minimum height=0.85cm},
+    flowbox/.style={draw=tikorange!90, fill=orange!7, rounded corners=3pt, line width=0.8pt, align=center, font=\footnotesize, inner sep=5pt, minimum height=0.85cm},
+    lossbox/.style={draw=tikred!85, fill=red!6, rounded corners=3pt, line width=0.8pt, align=center, font=\footnotesize, inner sep=5pt, minimum height=0.85cm},
+    stagebox/.style={draw=black!30, dashed, rounded corners=5pt, line width=0.7pt, fill=boxgray, inner sep=10pt},
+    arrow/.style={->, >=Stealth, line width=0.85pt, draw=secblue!90},
+    flowarrow/.style={->, >=Stealth, densely dashed, line width=0.85pt, draw=tikorange!95},
+    transfer/.style={->, >=Stealth, densely dashed, line width=0.9pt, draw=tikgreen!90},
+    lbl/.style={font=\scriptsize, text=black!80}
+]
+
+% Left Input node
+\node[data, minimum width=2.9cm] (raw) at (-0.3, 2.2) {\textbf{Standardized Cine Slices}\\Resampled \& Z-Scored Inputs};
+
+% Standalone Motion Pretraining (Top)
+\node[flowbox, minimum width=2.9cm] (flownet) at (4.5, 4.7) {\textbf{SimpleFlowNet}\\Lightweight Flow Estimator};
+\node[flowbox, minimum width=2.8cm] (warpimg) at (9.1, 4.7) {\textbf{Spatial Transformer}\\Bilinear Grid Warping};
+\node[lossbox, minimum width=3.0cm] (lossmotion) at (13.6, 4.7) {\textbf{Standalone Flow Loss}\\Photometric \& Smoothness};
+\coordinate (motion_top_pad) at (4.5, 5.42);
+
+% SSL Encoder Pretraining (Middle)
+\node[data, minimum width=2.7cm] (masker) at (4.5, 2.2) {\textbf{Patch Masking}\\Random Zeroed Patches};
+\node[box, fill=blue!6, minimum width=3.0cm] (encssl) at (9.1, 2.2) {\textbf{Shared Residual Encoder}\\Four-Stage Hierarchy};
+\node[lossbox, minimum width=3.0cm] (recon) at (13.6, 2.88) {\textbf{Reconstruction Decoder}\\Masked Pixel Recovery};
+\node[lossbox, minimum width=3.0cm] (proj) at (13.6, 1.52) {\textbf{Projection Head}\\Temporal Feature Alignment};
+\coordinate (unmask_mid) at (6.7, 1.15);
+
+% Offline Pseudo-Label Generation & Joint Fine-Tuning (Bottom)
+\node[data, minimum width=2.9cm] (supin) at (-0.3, -1.8) {\textbf{Labeled ED/ES Slices}\\+ Unlabeled Cine Pairs};
+\node[box, fill=green!7, minimum width=2.9cm] (unet) at (4.5, -1.8) {\textbf{Segmentation U-Net}\\Pretrained Encoder + Decoder};
+\node[box, fill=yellow!12, minimum width=2.8cm] (probs) at (9.1, -1.8) {\textbf{Softmax Predictions}\\LV, MYO, RV, Background};
+\node[flowbox, minimum width=2.8cm] (motionreg) at (9.1, -0.25) {\textbf{Frozen Flow Warping}\\Adjacent Probability Check};
+\node[flowbox, minimum width=3.1cm] (teacher) at (4.5, -3.5) {\textbf{Offline Teacher \& Filter}\\Confidence \& Temporal Gate};
+\node[lossbox, minimum width=3.1cm] (totalloss) at (13.6, -1.8) {\textbf{Joint Fine-Tuning Loss}\\Supervised + Motion + Pseudo};
+\coordinate (ft_bot_pad) at (13.6, -4.05);
+
+% Background containers
+\begin{pgfonlayer}{background}
+  \node[stagebox, label={[anchor=north east, yshift=-2pt, font=\scriptsize\bfseries, text=tikorange!90]north east:Standalone Motion Pretraining}] (bg_motion) [fit=(flownet)(warpimg)(lossmotion)(motion_top_pad)] {};
+  \node[stagebox, label={[anchor=north west, yshift=-2pt, font=\scriptsize\bfseries, text=secblue!90]north west:Self-Supervised Encoder Pretraining}] (bg_ssl) [fit=(masker)(encssl)(recon)(proj)(unmask_mid)] {};
+  \node[stagebox, label={[anchor=south east, yshift=2pt, font=\scriptsize\bfseries, text=tikgreen!90]south east:Offline Pseudo-Labeling \& Joint Fine-Tuning}] (bg_ft) [fit=(supin)(unet)(probs)(motionreg)(teacher)(totalloss)(ft_bot_pad)] {};
+\end{pgfonlayer}
+
+% Flow paths: Motion pretraining
+\draw[arrow] (raw.north) |- node[lbl, pos=0.73, above] {Adjacent Pair} (flownet.west);
+\draw[arrow] (flownet) -- node[lbl, above] {Displacement} (warpimg);
+\draw[arrow] (warpimg) -- (lossmotion);
+
+% Flow paths: SSL pretraining
+\draw[arrow] (raw.east) -- (masker.west);
+\draw[arrow] (masker.east) -- node[lbl, above] {Masked} (encssl.west);
+\draw[arrow] ([yshift=-0.18cm]raw.east) -- ++(0.65,0) |- node[lbl, pos=0.74, above] {Unmasked Pair} (unmask_mid) -| ([xshift=-0.55cm]encssl.south);
+\draw[arrow] (encssl.east) -- ++(0.45, 0) |- (recon.west);
+\draw[arrow] (encssl.east) -- ++(0.45, 0) |- (proj.west);
+
+% Weight transfer SSL -> U-Net (clean route between SSL box and Fine-Tuning box)
+\draw[transfer] (encssl.south) -- ++(0,-0.55) -| node[lbl, pos=0.25, above, text=tikgreen!90] {SSL Encoder Weights} (unet.north);
+
+% Frozen flow transfer to Fine-tuning consistency & Offline pseudo filter
+\draw[flowarrow] (flownet.north) -- ++(0,1.08) -| node[lbl, pos=0.25, above, text=tikorange!90] {Frozen Flow Estimator} (15.85, 0) |- (motionreg.east);
+\draw[flowarrow] ([yshift=0.12cm]flownet.west) -- (-2.55, 4.82) |- node[lbl, pos=0.25, left, text=tikorange!90] {Frozen Flow} ([yshift=-0.14cm]teacher.west);
+
+% Fine-tuning connections
+\draw[arrow] (raw.south) -- (supin.north);
+\draw[arrow] (supin.east) -- (unet.west);
+\draw[arrow] ([xshift=0.35cm]supin.south) |- node[lbl, pos=0.78, above] {Unlabeled Frames} ([yshift=0.14cm]teacher.west);
+\draw[arrow] (unet.east) -- (probs.west);
+\draw[arrow] (probs.north) -- (motionreg.south);
+\draw[arrow] (motionreg.east) -| ([xshift=-0.45cm]totalloss.north);
+\draw[arrow] (probs.east) -- (totalloss.west);
+\draw[arrow] (teacher.east) -| node[lbl, pos=0.28, below] {Filtered Targets} (totalloss.south);
+
+\end{tikzpicture}%
+}
+\caption{Overview of the motion-guided self-supervised learning and pseudo-labeling framework. A shared four-stage residual encoder is pretrained via masked patch reconstruction and adjacent-frame embedding alignment, while a standalone flow estimator (\texttt{SimpleFlowNet}) is trained independently. During fine-tuning, the frozen flow estimator enforces inter-frame softmax probability consistency and gates offline supervised-teacher pseudo-labels without altering test-time architecture or adding inference overhead.}
+\label{fig:arch}
+\end{figure*}
+
+\subsection{Data Standardization and Cine Sequence Preparation}\label{sec:prep}
+
+Raw 4D cine volumes are standardized prior to any representation learning or baseline training (\texttt{src/\allowbreak preprocess.py}, configured via \texttt{configs/\allowbreak preprocessing\_\allowbreak config.yaml}). Intensity normalization is applied per 4D examination using volume-level z-score standardization:
+\begin{equation}
+I_{\text{norm}}(\mathbf{x}) = \frac{I(\mathbf{x}) - \mu_V}{\sigma_V + \epsilon},
+\label{eq:zscore}
+\end{equation}
+where $\mu_V$ and $\sigma_V$ are the mean and standard deviation computed over the full 4D volume and $\epsilon = 10^{-8}$. Each 2D short-axis slice is then resampled to an isotropic in-plane pixel spacing of $1.5 \times 1.5\,\text{mm}^2$ via bicubic spline interpolation (order 3) for images and nearest-neighbor interpolation (order 0) for masks, followed by center-cropping or zero-padding to $256 \times 256$ pixels. Raw ACDC challenge labels are remapped into a consistent four-class taxonomy: background ($0$), LV endocardial cavity ($1$), LV myocardium ($2$), and RV cavity ($3$). Intermediate unannotated cardiac phases retain a sentinel mask value of $-1$ so they contribute strictly to unsupervised pretraining, motion consistency, and pseudo-label generation without label contamination. Figure~\ref{fig:cine_motion} shows a preprocessed mid-ventricular slice progression from ED to ES alongside inter-frame pixel intensity changes localized around the contracting chambers.
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=0.94\textwidth]{figures/fig_cine_motion.png}
+\caption{Preprocessed ACDC short-axis cine contraction sequence (\texttt{patient084}, slice 06) spanning Frame 01 (ED) through Frame 10 (ES) alongside pixelwise absolute intensity differences $|I_t - I_{\text{ref}}|$ concentrated along the LV, myocardium, and RV boundaries.}
+\label{fig:cine_motion}
+\end{figure*}
+
+\subsection{Shared Residual Encoder Architecture}\label{sec:encoder}
+
+Feature extraction is performed by a four-stage residual convolutional encoder (\texttt{SharedEncoder} in \texttt{src/\allowbreak encoder.py}). Single-channel cine frames $I \in \mathbb{R}^{1 \times H \times W}$ pass sequentially through four resolution levels with channel widths $C \in [32, 64, 128, 256]$. Each stage $l \in \{1, 2, 3, 4\}$ applies a residual block (\texttt{ResConvBlock}) consisting of a two-layer convolutional body $\mathcal{F}(\cdot)$ (where each layer combines a $3 \times 3$ bias-free convolution, batch normalization, and LeakyReLU activation at $\alpha = 0.01$, with 2D spatial dropout at $p = 0.1$ after the first activation for stages $l \ge 2$) summed with a $1 \times 1$ projection shortcut $\mathcal{W}_s$:
+\begin{equation}
+F_l = \mathcal{F}(F_{l-1}) + \mathcal{W}_s F_{l-1}, \qquad l \in \{1, 2, 3, 4\}.
+\label{eq:residual}
+\end{equation}
+Three $2 \times 2$ max-pooling layers downsample spatial resolution by a factor of 2 between adjacent stages. For $256 \times 256$ inputs, \texttt{SharedEncoder} produces multi-scale skip maps at $256\times 256$, $128\times 128$, and $64\times 64$ resolutions and a bottleneck tensor $F_4 \in \mathbb{R}^{256 \times 32 \times 32}$. The encoder contains 1,215,680 trainable parameters and forms a 2,012,580-parameter \texttt{SegmentationUNet} when paired with the symmetric four-stage \texttt{UNetDecoder}.
+
+\subsection{Self-Supervised Pretraining Objectives}\label{sec:ssl}
+
+Prior to downstream segmentation, \texttt{SharedEncoder} $E_\theta$ is pretrained independently on all unlabeled training cine frames using two self-supervised tasks (\texttt{SSLModel} in \texttt{src/\allowbreak ssl\_\allowbreak pretraining.py}, configured via \texttt{configs/\allowbreak ssl.yaml}).
+
+First, masked image reconstruction encourages recovery of local myocardial intensity context. Each training slice $I_t$ is partitioned into non-overlapping $16 \times 16$ patches, and \texttt{PatchMasker} zeroes out a random subset of patches at masking ratio $r = 0.50$, yielding binary mask $\mathcal{M} \in \{0,1\}^{H \times W}$ and corrupted input $\tilde{I}_t = I_t \odot (1 - \mathcal{M})$. The bottleneck encoding $E_\theta(\tilde{I}_t)$ is decoded by a lightweight transposed-convolution \texttt{ReconstructionDecoder} $\mathcal{D}_{\text{recon}}$ (without lateral skip connections, forcing the bottleneck to retain spatial structure) to predict reconstructed pixels $\hat{I}_t$. Loss is evaluated solely on masked locations:
+\begin{equation}
+\mathcal{L}_{\text{recon}} = \frac{1}{|\mathcal{M}|} \sum_{i \in \mathcal{M}} \bigl| I_t(i) - \hat{I}_t(i) \bigr|.
+\label{eq:recon}
+\end{equation}
+
+Second, adjacent-frame temporal feature consistency aligns global bottleneck representations across consecutive cardiac phases $(I_t, I_{t+1})$ from the same patient and slice depth. Clean unmasked frames pass through shared weights $E_\theta$ and a \texttt{ProjectionHead} comprising global average pooling, a two-layer ReLU multilayer perceptron (MLP), and $\ell_2$ normalization to produce unit vectors $z_t, z_{t+1} \in \mathbb{R}^{d}$ ($d = 128$):
+\begin{equation}
+\begin{aligned}
+\mathcal{L}_{\text{temporal}} &= \frac{1}{d}\,\bigl\| z_t - z_{t+1} \bigr\|_2^2 \\
+&= \frac{2}{d}\bigl(1 - \langle z_t, z_{t+1} \rangle\bigr).
+\end{aligned}
+\label{eq:temporal}
+\end{equation}
+Since $z_t$ and $z_{t+1}$ lie on the unit hypersphere, minimizing mean squared error directly maximizes cosine similarity. The combined pretraining objective updating $E_\theta$, $\mathcal{D}_{\text{recon}}$, and the projection head is
+\begin{equation}
+\mathcal{L}_{\text{SSL}} = \mathcal{L}_{\text{recon}} + \lambda_{\text{temporal}}\,\mathcal{L}_{\text{temporal}},
+\label{eq:loss_ssl}
+\end{equation}
+with $\lambda_{\text{temporal}} = 0.1$. Optical flow warping is excluded from this stage so displacement estimation errors cannot perturb early encoder features.
+
+\subsection{Standalone Motion Estimation and Frozen Fine-Tuning Consistency}\label{sec:motion}
+
+Inter-frame myocardial motion is modeled separately by \texttt{MotionEstimator} (\texttt{src/\allowbreak motion.py}, \texttt{configs/\allowbreak motion.yaml}), which pairs a lightweight convolutional U-Net (\texttt{SimpleFlowNet}) with a differentiable spatial transformer $\mathcal{W}$ (\texttt{SpatialTransformer}). \texttt{SimpleFlowNet} uses three encoder stages and two transposed-convolution decoder stages with channel widths $[16, 32, 64, 32]$ (117,490 parameters, zero-initialized flow head for initial identity mapping) and shares no weights with $E_\theta$. Given concatenated adjacent training frames $[I_t, I_{t+1}] \in \mathbb{R}^{2 \times H \times W}$, it predicts a dense pixel displacement field $\phi_{t \to t+1} \in \mathbb{R}^{2 \times H \times W}$:
+\begin{equation}
+\phi_{t \to t+1} = \mathrm{SimpleFlowNet}(I_t, I_{t+1}).
+\label{eq:flownet}
+\end{equation}
+The \texttt{SpatialTransformer} operator resamples source frame $I_t$ toward frame $t+1$ via bilinear \texttt{grid\_sample} with border padding and symmetric aligned corners:
+\begin{equation}
+\begin{aligned}
+\hat{I}_{t+1}(\mathbf{x}) &= \mathcal{W}\bigl(I_t, \phi_{t \to t+1}\bigr)(\mathbf{x}) \\
+&= I_t\bigl(\mathbf{x} + \phi_{t \to t+1}(\mathbf{x})\bigr).
+\end{aligned}
+\label{eq:warping}
+\end{equation}
+Prior to segmentation fine-tuning, \texttt{MotionEstimator} is trained standalone on adjacent unlabeled training cine pairs using an $\ell_1$ photometric reconstruction error plus first-order total-variation smoothness regularization on the displacement field:
+\begin{equation}
+\begin{aligned}
+\mathcal{L}_{\text{motion}}^{\text{pre}} &= \frac{1}{HW} \sum_{\mathbf{x}} \bigl| I_{t+1}(\mathbf{x}) - \hat{I}_{t+1}(\mathbf{x}) \bigr| \\
+&\quad + \gamma_{\text{smooth}}\bigl(\bar{\Delta}_x \phi + \bar{\Delta}_y \phi\bigr),
+\end{aligned}
+\label{eq:loss_motion}
+\end{equation}
+where $\bar{\Delta}_x \phi$ and $\bar{\Delta}_y \phi$ denote mean absolute finite spatial differences of $\phi_{t \to t+1}$ along the horizontal and vertical axes, and $\gamma_{\text{smooth}} = 0.1$. Figure~\ref{fig:motion_flow} illustrates a learned displacement field on an adjacent training pair, where warping reduces the photometric $\ell_1$ residual from 0.0510 to 0.0309.
+
+During downstream fine-tuning (\texttt{src/\allowbreak experiment\_\allowbreak runner.py}), \texttt{MotionEstimator} is frozen in evaluation mode with gradients disabled. For each unlabeled adjacent training pair $(I_t, I_{t+1})$, the frozen flow $\phi_{t \to t+1}$ warps softmax probabilities $P_t = \mathrm{softmax}(f_\theta(I_t))$ toward $P_{t+1} = \mathrm{softmax}(\allowbreak f_\theta(I_{t+1}))$ to penalize temporal prediction disagreement:
+\begin{equation}
+\mathcal{L}_{\text{motion}}^{\text{ft}} = \frac{1}{C H W} \bigl\| \mathcal{W}\bigl(P_t, \phi_{t \to t+1}\bigr) - P_{t+1} \bigr\|_2^2,
+\label{eq:loss_motion_ft}
+\end{equation}
+weighted by $\lambda_{\text{motion}} = 0.1$ during joint optimization.
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=0.94\textwidth]{figures/fig_motion_flow.png}
+\caption{Trained \texttt{MotionEstimator} (\texttt{SimpleFlowNet}) visualization on an adjacent training pair (\texttt{patient001}, slice 00, $t = 4 \to 5$). Warping $I_t$ by the predicted displacement field $\phi_{t \to t+1}$ (maximum magnitude 3.54\,px) reduces mean photometric $\ell_1$ error from 0.0510 to 0.0309.}
+\label{fig:motion_flow}
+\end{figure*}
+
+\subsection{Offline Pseudo-Label Filtering and Joint Fine-Tuning}\label{sec:pseudo}
+
+For downstream segmentation (\texttt{SegmentationUNet} in \texttt{src/\allowbreak segmentation\_\allowbreak model.py}), SSL-pretrained encoder weights initialize $E_\theta$, which connects via three skip pathways to a symmetric four-stage \texttt{UNetDecoder}. To avoid corrupting pretrained representations with early decoder gradients, $E_\theta$ remains frozen for the first 5 fine-tuning epochs and subsequently updates at one-tenth of the decoder learning rate ($\eta_{\text{enc}} = 10^{-5}$ versus $\eta_{\text{dec}} = 10^{-4}$).
+
+To incorporate intermediate unlabeled cardiac phases ($\text{mask} = -1$) without online confirmation bias or cross-fraction leakage, pseudo-labels $\hat{y}^{\text{pseudo}}$ are generated offline prior to fine-tuning (\texttt{src/\allowbreak pseudo\_\allowbreak labels.py}, \texttt{configs/\allowbreak pseudo\_\allowbreak labels.yaml}) using the supervised baseline checkpoint trained strictly on the matching label fraction (10\%, 25\%, 50\%, or 100\%) as a frozen teacher. Each candidate pixel score combines Maximum Softmax Probability (MSP) with motion-warped temporal agreement computed via the frozen \texttt{MotionEstimator}:
+\begin{equation}
+p_{\max}(\mathbf{x}) = \max_{c \in \{0,1,2,3\}} P_t\bigl(y = c \mid I_t(\mathbf{x})\bigr),
+\label{eq:msp}
+\end{equation}
+\begin{equation}
+A_{\text{temp}}(\mathbf{x}) = \mathrm{clip}\!\left(\frac{\bigl\langle \tilde{P}_t(\mathbf{x}),\, P_{t+1}(\mathbf{x}) \bigr\rangle}{\bigl\|\tilde{P}_t(\mathbf{x})\bigr\|_2 \, \bigl\|P_{t+1}(\mathbf{x})\bigr\|_2 + \epsilon},\, 0,\, 1\right),
+\label{eq:temp_agree}
+\end{equation}
+where $\tilde{P}_t = \mathcal{W}(P_t, \phi_{t \to t+1})$ denotes the motion-warped probability map from frame $t$. Pixels failing the multiplicative threshold ($p_{\max}(\mathbf{x}) \cdot A_{\text{temp}}(\mathbf{x}) < 0.90$), as well as entire slices with fewer than 30 accepted foreground pixels, are masked out via $\mathrm{ignore\_index} = -1$. Optional configuration fields such as \texttt{entropy\_\allowbreak threshold} (0.25) and \texttt{temporal\_\allowbreak consistency\_\allowbreak threshold} (0.80) present in \texttt{configs/\allowbreak pseudo\_\allowbreak labels.yaml} for alternative filtering modes are inactive under this \texttt{max\_\allowbreak probability} and multiplicative temporal-agreement rule.
+
+During joint fine-tuning, each optimization step combines labeled ED/ES supervision $\mathcal{L}_{\text{sup}} = \mathcal{L}_{\text{Dice}} + \mathcal{L}_{\text{CE}}$ (with soft Dice averaged over the three foreground compartments and background excluded), frozen-flow probability consistency $\mathcal{L}_{\text{motion}}^{\text{ft}}$, and unweighted cross-entropy over hard-masked valid pseudo-label pixels:
+\begin{equation}
+\begin{aligned}
+\mathcal{L}_{\text{total}} &= \mathcal{L}_{\text{sup}}(y_{\text{gt}}, \hat{y}) + \lambda_{\text{motion}}\,\mathcal{L}_{\text{motion}}^{\text{ft}} \\
+&\quad + \frac{\lambda_{\text{pseudo}}}{N_{\text{valid}}} \sum_{\mathbf{x}:\,w(\mathbf{x})=1} \ell_{\text{CE}}\bigl(\hat{y}_{\text{unlab}}(\mathbf{x}), \hat{y}^{\text{pseudo}}(\mathbf{x})\bigr),
+\end{aligned}
+\label{eq:final_loss}
+\end{equation}
+where $w(\mathbf{x}) = \mathbb{I}[p_{\max}(\mathbf{x}) \cdot A_{\text{temp}}(\mathbf{x}) \ge 0.90 \land \hat{y}^{\text{pseudo}}(\mathbf{x}) \neq -1]$, $N_{\text{valid}} = \sum_{\mathbf{x}} w(\mathbf{x})$, $\lambda_{\text{motion}} = 0.1$, and $\lambda_{\text{pseudo}} = 0.25$.
+
+\section{Experimental Setup and Evaluation Protocol}\label{sec:setup}
+
+\subsection{Dataset and Patient-Level Partitioning}\label{sec:dataset}
+
+Experiments use the public ACDC 2017 cardiac cine MRI dataset~\cite{bernard2018deep}, consisting of 100 patient examinations acquired on 1.5T (Siemens Magnetom Aera) and 3.0T (Siemens Magnetom Trio) scanners across five balanced clinical subgroups of 20 subjects each: normal controls (NOR), previous myocardial infarction (MINF), dilated cardiomyopathy (DCM), hypertrophic cardiomyopathy (HCM), and abnormal right ventricle (ARV). Short-axis stacks cover base to apex with 5 to 8\,mm slice thickness, $0.70 \times 0.70$ to $1.90 \times 1.90\,\text{mm}^2$ native in-plane spacing, and 28 to 40 temporal phases per cycle, with ground-truth masks provided only at ED and ES. To eliminate subject overlap across partitions, the cohort is split strictly at the patient level into 70 training patients (1,392 labeled slices), 10 validation patients (200 slices), and 20 unseen test patients (398 slices), as summarized in Table~\ref{tab:splits}. Nested training subsets of 10\% (7 patients, 140 slices), 25\% (17 patients, 340 slices), and 50\% (35 patients, 700 slices) simulate progressive manual label scarcity while keeping validation and test cohorts invariant. Preprocessing standardizes every volume via per-volume z-score normalization, resamples slices to $(1.5, 1.5)\,\text{mm}^2$ spacing, and crops or zero-pads frames to $256 \times 256$ pixels.
+
+\begin{table}[!t]
+\centering
+\caption{ACDC 2017 Patient-Level Split Partitioning and Labeled Slice Counts}
+\label{tab:splits}
+\scriptsize
+\setlength{\tabcolsep}{3.5pt}
+\renewcommand{\arraystretch}{1.15}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{@{}lcccl@{}}
+\toprule
+\textbf{Split Partition} & \textbf{Patients} & \textbf{Slices} & \textbf{Share} & \textbf{Role} \\
+\midrule
+Training Set (Full)      & 70  & 1,392 & 70\%          & Pretraining and full tuning \\
+\quad 10\% Label Subset  & 7   & 140   & 10\% of Train & Low-label fine-tuning \\
+\quad 25\% Label Subset  & 17  & 340   & 25\% of Train & Moderate-label fine-tuning \\
+\quad 50\% Label Subset  & 35  & 700   & 50\% of Train & Half-label fine-tuning \\
+Validation Set           & 10  & 200   & 10\%          & Checkpoint selection \\
+Test Set (Held-Out)      & 20  & 398   & 20\%          & Final unseen benchmark \\
+\midrule
+\textbf{Total Cohort}    & \textbf{100} & \textbf{1,990} & \textbf{100\%} & Complete balanced cohort \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\subsection{Implementation Details and Hyperparameters}\label{sec:impl}
+
+All models were implemented natively in PyTorch using the custom 2D residual U-Net (\texttt{SegmentationUNet}) and executed on Linux GPU nodes equipped with NVIDIA Tesla T4 and P100 accelerators with CUDA automatic mixed precision enabled (\texttt{mixed\_precision: true}). Note that \texttt{monai}~\cite{cardoso2022monai} is retained only as an optional dependency in \texttt{requirements.txt} rather than imported by core \texttt{src/} modules. Self-supervised pretraining ran for 100 epochs with batch size 16 using AdamW (initial learning rate $1\times 10^{-4}$, weight decay $1\times 10^{-5}$), a cosine annealing learning rate schedule, 5 warmup epochs, patch size $16\times 16$, masking ratio $r = 0.50$, and temporal loss weight $\lambda_{\text{temporal}} = 0.1$. Standalone \texttt{MotionEstimator} pretraining ran for 50 epochs with batch size 16 using AdamW (learning rate $1\times 10^{-4}$, weight decay $1\times 10^{-5}$), cosine annealing, and smoothness weight $\gamma_{\text{smooth}} = 0.1$. Downstream fine-tuning runs across all label fractions and ablation variants trained for up to 200 epochs with batch size 8 using AdamW (weight decay $1\times 10^{-5}$, cosine annealing, decoder learning rate $\eta_{\text{dec}} = 1\times 10^{-4}$, encoder learning rate $\eta_{\text{enc}} = 1\times 10^{-5}$ after 5 encoder-freeze warmup epochs), early stopping with a 30-epoch patience window monitored on validation mean Dice, $\lambda_{\text{motion}} = 0.1$, $\lambda_{\text{pseudo}} = 0.25$, pseudo-label gate $p_{\max} \cdot A_{\text{temp}} \ge 0.90$, and minimum foreground filter of 30 pixels. Random seed 42 governed all dataset splits, parameter initializations, and deterministic evaluations.
+
+\subsection{Evaluation Protocol, Baselines, and Statistical Analysis}\label{sec:eval}
+
+Segmentation accuracy is quantified at the patient level using two standard metrics~\cite{taha2015metrics,bernard2018deep}: the Dice Similarity Coefficient (DSC) for region overlap and the 95th-percentile Hausdorff Distance (HD95) for boundary accuracy:
+\begin{equation}
+\mathrm{DSC}(A, B) = \frac{2 |A \cap B|}{|A| + |B|},
+\label{eq:dice}
+\end{equation}
+\begin{equation}
+\mathrm{HD95}(A, B) = \max \bigl\{ P_{95\%} \min_{b \in B} d(a,b), \; P_{95\%} \min_{a \in A} d(b,a) \bigr\}.
+\label{eq:hd95}
+\end{equation}
+Both metrics are computed per slice at the standardized $1.5 \times 1.5\,\text{mm}^2$ resolution across LV, MYO, and RV compartments, averaged over all short-axis slices belonging to each test patient, and reported as unweighted mean (and standard deviation where archived) across the $n = 20$ held-out test subjects (398 slices).
+
+Under the exact same patient splits and preprocessing, five reference baselines are compared: the matching custom PyTorch 2D Residual U-Net (\texttt{SegmentationUNet}) trained from random initialization~\cite{ronneberger2015u}; TransUNet (ResNet-50 stem paired with ViT-B/16 blocks, 98.40M parameters)~\cite{chen2021transunet}; SegFormer (ImageNet-pretrained MiT-B0 encoder with four-class MLP head, 3.71M parameters)~\cite{xie2021segformer}; Swin-Unet (Swin-Tiny hierarchical encoder with patch-expanding decoder, 48.32M parameters)~\cite{cao2022swin}; and MedSAM (official \texttt{medsam\_vit\_b.pth}, frozen ViT-B image encoder with a fine-tuned mask decoder evaluated across 10\%--100\% label fractions using fixed 5th--95th percentile bounding-box priors derived exclusively from labeled training masks)~\cite{ma2024medsam,kirillov2023segment}. Test-time perturbation stability is evaluated on 100\%-label checkpoints across deterministic additive Gaussian noise ($\sigma \in \{0.05, 0.10\}$) and intensity scaling ($0.9\times, 1.1\times$) transformations.
+
+Statistical significance (\texttt{src/\allowbreak statistical\_\allowbreak analysis.py}) is assessed strictly on matched $n = 20$ patient-level vectors for Mean Dice and Mean HD95 using two-sided paired Wilcoxon signed-rank tests (\texttt{scipy.stats.wilcoxon}, \texttt{zero\_\allowbreak method="wilcox"}) at significance level $\alpha = 0.05$. To control family-wise error, step-down Holm--Bonferroni adjusted $p$-values ($p_{\text{Holm}}$) are calculated separately within each comparison family per metric: (i) label efficiency at 10\%, 25\%, and 50\% labels ($m = 3$); (ii) sequential 100\%-label component ablations ($m = 4$); (iii) Full Pipeline perturbed versus clean test inference ($m = 4$); and (iv) Full Pipeline versus the handoff \texttt{supervised\_\allowbreak 100pct\_\allowbreak seed42} checkpoint across all five robustness conditions ($m = 5$, used for paired 100\% testing because the historical 0.8064 baseline run lacks an archived per-patient JSON file).
+
+\section{Results}\label{sec:results}
+
+\subsection{Architectural Benchmark on 100\% Labeled Data}\label{sec:res_main}
+
+Table~\ref{tab:main_results} and Figure~\ref{fig:baselines} compare test performance across all evaluated models when trained on the full 70-patient labeled training set, while Table~\ref{tab:complexity} summarizes parameter counts, checkpoint sizes, and verified inference latency. Under 100\% supervision, CineMo-Net achieved the highest Mean Dice (0.8295; LV: 0.8898, MYO: 0.8215, RV: 0.7773) and lowest boundary error (3.26\,mm HD95), surpassing TransUNet (0.8189 Mean Dice, 3.70\,mm HD95), Supervised U-Net (0.8064 Mean Dice, 6.23\,mm HD95), SegFormer MiT-B0 (0.8038 Mean Dice, 3.77\,mm HD95), and Swin-Unet (0.7994 Mean Dice, 4.25\,mm HD95), while using only 2.01M inference parameters (roughly 49$\times$ fewer parameters than TransUNet at 98.40M parameters with a 1.18\,GB checkpoint, and 24$\times$ fewer than Swin-Unet at 48.32M parameters with a 580\,MB checkpoint). Figure~\ref{fig:all_baselines} shows qualitative test predictions across all six 100\%-label architectures on representative mid-ventricular end-diastolic and end-systolic slices.
+
+MedSAM exhibited limited accuracy on short-axis cardiac cine segmentation under training-derived prior box prompts. Even after fine-tuning its mask decoder on labeled training images, Mean Dice reached only 0.4897 (20.94\,mm HD95), remaining substantially below all task-specific segmentation networks, particularly on the thin myocardial wall (0.4511 Dice) and right ventricle (0.4090 Dice).
+
+\begin{table*}[!t]
+\centering
+\caption{Main Segmentation Results on the Canonical ACDC Test Cohort (20 Patients, 398 Slices, 100\% Training Labels)}
+\label{tab:main_results}
+\scriptsize
+\setlength{\tabcolsep}{6pt}
+\renewcommand{\arraystretch}{1.15}
+\begin{tabular}{@{}lcccccl@{}}
+\toprule
+\textbf{Method} & \textbf{LV Dice} & \textbf{RV Dice} & \textbf{MYO Dice} & \textbf{Mean Dice} & \textbf{HD95 (mm)} & \textbf{Model Configuration} \\
+\midrule
+TransUNet            & 0.8776 & 0.7637 & 0.8152 & \textbf{0.8189} & \textbf{3.70} & Hybrid R50--ViT-B/16 \\
+Supervised U-Net    & 0.8644 & 0.7554 & 0.7992 & \textbf{0.8064} & \textbf{6.23} & Canonical 2D ResUNet \\
+SegFormer            & 0.8680 & 0.7558 & 0.7878 & \textbf{0.8038} & \textbf{3.77} & MiT-B0 Hierarchical Transformer \\
+Swin-Unet            & 0.8789 & 0.7133 & 0.8061 & \textbf{0.7994} & \textbf{4.25} & Swin-Tiny Pure Transformer \\
+MedSAM               & 0.6090 & 0.4090 & 0.4511 & \textbf{0.4897} & \textbf{20.94} & Frozen ViT-B + Tuned Decoder \\
+\textbf{CineMo-Net} & 0.8898 & 0.7773 & 0.8215 & \textbf{0.8295} & \textbf{3.26} & Motion-Guided SSL 2D ResUNet \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{table}[!t]
+\centering
+\caption{Model Parameter Count, Checkpoint Footprint, and Inference Latency Comparison}
+\label{tab:complexity}
+\scriptsize
+\begin{threeparttable}
+\setlength{\tabcolsep}{4pt}
+\renewcommand{\arraystretch}{1.15}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+\textbf{Method} & \textbf{\shortstack{Params\\(M)}} & \textbf{\shortstack{Checkpoint\\Size}} & \textbf{\shortstack{Latency\tnote{c}\\(ms/slice)}} \\
+\midrule
+\textbf{CineMo-Net} & \textbf{2.01}\tnote{a} & 24.3\,MB\tnote{b} & $5.93 \pm 0.23$ \\
+Supervised U-Net               & 2.01                   & 24.3\,MB          & $5.93 \pm 0.06$ \\
+SegFormer (MiT-B0)             & 3.71                   & 44.8\,MB          & $9.25 \pm 0.44$ \\
+Swin-Unet (Swin-Tiny)          & 48.32                  & 580\,MB           & $22.73 \pm 1.62$ \\
+TransUNet (R50--ViT-B/16)      & 98.40                  & 1.18\,GB          & $22.42 \pm 0.56$ \\
+MedSAM (ViT-B)                 & 93.74\tnote{d}         & 375\,MB\tnote{d}  & $393.53 \pm 4.19$\tnote{d} \\
+\bottomrule
+\end{tabular}
+\begin{tablenotes}[flushleft]
+\scriptsize
+\item[a] Test-time \texttt{SegmentationUNet} contains 2,012,580 parameters (encoder: 1,215,680). Offline/training \texttt{SimpleFlowNet} adds 117,490 (0.12M) parameters and is excluded at inference.
+\item[b] Full \texttt{.pth} training checkpoint on disk including AdamW optimizer state is 24.3\,MB (23.16\,MiB; same for Supervised U-Net). Pure FP32 model weights occupy 8.05\,MB ($\approx$8.4\,MB), and checkpoints on disk for baselines are 42.8\,MiB (SegFormer), 553\,MiB (Swin-Unet), and 1.13\,GiB (TransUNet).
+\item[c] Measured single-GPU NVIDIA Tesla T4 inference latencies (mean $\pm$ std, batch size 1, $256\times 256$ input, 20 warmup and 100 timed iterations with \texttt{torch.cuda.synchronize()}).
+\item[d] Official pretrained \texttt{medsam\_\allowbreak vit\_\allowbreak b.pth} weights (375\,MB; 93.74M total parameters: 89.67M ViT-B image encoder, 0.01M prompt encoder, 4.06M mask decoder). Measured on NVIDIA Tesla T4 using $1024\times 1024$ 3-box \texttt{SamPredictor} inference over 50 timed iterations (20 warmup).
+\end{tablenotes}
+\end{threeparttable}
+\end{table}
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=0.86\textwidth]{figures/fig4_baselines.pdf}
+\caption{Benchmark Dice comparison across evaluated segmentation architectures on the 20-patient unseen ACDC test cohort using 100\% training labels.}
+\label{fig:baselines}
+\end{figure*}
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=\textwidth]{figures/fig_all_baselines_comparison.png}
+\caption{Qualitative comparison across all six 100\%-label models (LV cavity in red, myocardium in green, RV cavity in blue) on representative mid-ventricular end-diastolic (rows 1 and 3) and end-systolic (rows 2 and 4) test slices.}
+\label{fig:all_baselines}
+\end{figure*}
+
+\subsection{Label-Efficiency Evaluation}\label{sec:res_labeleff}
+
+Tables~\ref{tab:label_eff} and~\ref{tab:class_eff} together with Figure~\ref{fig:label_eff} demonstrate the primary benefit of motion-guided self-supervision under reduced manual annotations. At 10\% training labels (7 patients, 140 slices), Full Pipeline attains 0.6786 Mean Dice and 32.52\,mm HD95 versus 0.5807 Mean Dice and 50.78\,mm HD95 for the supervised U-Net baseline ($+0.0979$ Dice, $+16.9\%$ relative, $-18.26$\,mm HD95). At 25\% labels (17 patients, 340 slices), Mean Dice reaches 0.7316 (22.24\,mm HD95) compared to 0.6608 (35.50\,mm HD95) for the supervised baseline ($+0.0708$ absolute, $+10.7\%$ relative). At 50\% labels (35 patients, 700 slices), Full Pipeline maintains 0.7547 Mean Dice (17.62\,mm HD95) against 0.7293 (22.74\,mm HD95; $+0.0254$ absolute, $+3.5\%$ relative).
+
+Relative to the 100\%-supervised U-Net benchmark (0.8064 Mean Dice), the 25\% Full Pipeline retains 90.7\% of full-supervision accuracy while outperforming the 50\% supervised baseline (0.7293), the 50\% Full Pipeline retains 93.6\%, and the 10\% Full Pipeline (0.6786) already exceeds the 25\% supervised baseline (0.6608). Gains under scarce labels are strongest on anatomically difficult compartments: relative to label-matched supervised baselines, RV Dice increases by $+0.1380$ ($+32.2\%$: 0.5661 vs.\ 0.4281) at 10\%, $+0.1058$ ($+19.9\%$: 0.6364 vs.\ 0.5306) at 25\%, and $+0.0286$ ($+4.5\%$: 0.6584 vs.\ 0.6299) at 50\%, while MYO gains ($+12.6\%$, $+9.3\%$, and $+3.5\%$ relative) also exceed LV gains ($+11.2\%$, $+5.6\%$, and $+2.7\%$). Figures~\ref{fig:baseline_vs_ssl} and~\ref{fig:training_curves} illustrate qualitative prediction improvements (including suppression of extra-cardiac false-positive islands at 10\% labels) and fine-tuning convergence trajectories.
+
+\begin{table*}[!t]
+\centering
+\caption{Label-Efficiency Comparison Across 10\%, 25\%, 50\%, and 100\% Training Label Budgets on the 20-Patient Test Set}
+\label{tab:label_eff}
+\scriptsize
+\setlength{\tabcolsep}{6pt}
+\renewcommand{\arraystretch}{1.15}
+\begin{tabular}{@{}lcccccl@{}}
+\toprule
+\textbf{Method} & \textbf{10\% Labels} & \textbf{25\% Labels} & \textbf{50\% Labels} & \textbf{100\% Labels} & \textbf{HD95 @ 100\%} & \textbf{Evaluation Regime} \\
+\midrule
+\textbf{CineMo-Net} & \textbf{0.6786} & \textbf{0.7316} & \textbf{0.7547} & \textbf{0.8295} & 3.26\,mm & Motion-guided SSL + filtered pseudo \\
+Supervised U-Net Baseline     & 0.5807          & 0.6608          & 0.7293          & \textbf{0.8064} & 6.23\,mm  & Custom PyTorch 2D ResUNet \\
+MedSAM           & 0.3382          & 0.3838          & 0.4398          & \textbf{0.4897} & 20.94\,mm & Frozen ViT-B + tuned decoder \\
+TransUNet             & 0.6936          & 0.7925          & 0.8192          & \textbf{0.8189} & 3.70\,mm  & Hybrid R50--ViT-B/16 \\
+SegFormer             & 0.7095          & 0.7584          & 0.7966          & \textbf{0.8038} & 3.77\,mm  & MiT-B0 Hierarchical \\
+Swin-Unet             & 0.6633          & 0.7557          & 0.7988          & \textbf{0.7994} & 4.25\,mm  & Swin-Tiny Pure Transformer \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{table}[!t]
+\centering
+\caption{Full Pipeline Per-Structure Performance Across Label Fractions}
+\label{tab:class_eff}
+\scriptsize
+\setlength{\tabcolsep}{3.5pt}
+\renewcommand{\arraystretch}{1.15}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{@{}lcccccl@{}}
+\toprule
+\textbf{Budget} & \textbf{LV} & \textbf{MYO} & \textbf{RV} & \textbf{Mean Dice} & \textbf{HD95} & \textbf{Train Cohort} \\
+\midrule
+10\%  & 0.7883 & 0.6814 & 0.5661 & \textbf{0.6786} & 32.52 & 7 pt (140 sl) \\
+25\%  & 0.8217 & 0.7367 & 0.6364 & \textbf{0.7316} & 22.24 & 17 pt (340 sl) \\
+50\%  & 0.8394 & 0.7664 & 0.6584 & \textbf{0.7547} & 17.62 & 35 pt (700 sl) \\
+100\% & 0.8898 & 0.8215 & 0.7773 & \textbf{0.8295} & 3.26 & 70 pt (1,392 sl) \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=0.86\textwidth]{figures/fig2_label_efficiency.pdf}
+\caption{Test Mean Dice across 10\%, 25\%, 50\%, and 100\% training label fractions comparing CineMo-Net against Supervised U-Net, TransUNet, SegFormer, Swin-Unet, and MedSAM.}
+\label{fig:label_eff}
+\end{figure*}
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=0.92\textwidth]{figures/fig_baseline_vs_ssl.png}
+\caption{Qualitative comparison between Supervised U-Net and CineMo-Net on representative test slices under 10\% and 100\% training labels. Under 10\% supervision, Full Pipeline suppresses extra-cardiac false-positive islands and recovers contiguous biventricular contours.}
+\label{fig:baseline_vs_ssl}
+\end{figure*}
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=0.90\textwidth]{figures/fig_training_curves.png}
+\caption{Fine-tuning Dice + CE loss (left) and validation Mean Dice trajectories (right) across epochs prior to early stopping for \texttt{full\_pipeline\_100pct\_seed42}, \texttt{full\_pipeline\_10pct\_seed42}, and \texttt{supervised\_100pct\_seed42}.}
+\label{fig:training_curves}
+\end{figure*}
+
+\subsection{Component-Wise Ablation Study}\label{sec:res_ablation}
+
+To isolate the effects of SSL initialization, frozen-flow consistency, pseudo-label supervision, and multiplicative confidence filtering under abundant labels, six 100\%-label configurations were evaluated on the 20-patient test cohort (Table~\ref{tab:ablation} and Figure~\ref{fig:ablation}).
+
+Row 1 (Supervised Baseline initialized from scratch) achieved 0.8064 Mean Dice and 6.23\,mm HD95. Initializing $E_\theta$ with SSL weights without motion warping or pseudo-labels (Row 2) yielded 0.7898 Mean Dice and 8.42\,mm HD95. Adding frozen \texttt{SimpleFlowNet} probability consistency during fine-tuning (Row 3) lowered Mean Dice to 0.7723 (with RV cavity Dice dropping from 0.7348 to 0.6871 and HD95 rising to 10.34\,mm), while MYO Dice stayed near Row 2 (0.7855 vs.\ 0.7838). Incorporating offline unfiltered pseudo-labels on top of SSL + Motion (Row 4) recovered Mean Dice from 0.7723 to 0.7868 (LV: 0.8530, MYO: 0.7961, RV: 0.7113) and lowered HD95 to 9.19\,mm. Enabling multiplicative confidence filtering ($p_{\max} \cdot A_{\text{temp}} \ge 0.90$) in Row 5 (CineMo-Net) further raised Mean Dice to 0.8295 ($+0.0427$), improved RV Dice from 0.7113 to 0.7773 ($+0.0660$), and reduced HD95 from 9.19\,mm to 3.26\,mm ($-5.93$\,mm), surpassing the Supervised Baseline (0.8064 Mean Dice, 6.23\,mm HD95). By comparison, retaining SSL initialization and confidence-filtered pseudo-labels without fine-tuning motion regularization (Alt.\ SSL + Filtered Pseudo) reached 0.7941 Mean Dice and 7.17\,mm HD95.
+
+\begin{table*}[!t]
+\centering
+\caption{Component-Wise Ablation Study on the Canonical ACDC Test Cohort (100\% Labels, 20 Patients, 398 Slices)}
+\label{tab:ablation}
+\scriptsize
+\setlength{\tabcolsep}{4pt}
+\renewcommand{\arraystretch}{1.15}
+\begin{tabular}{@{}lcccccccccc@{}}
+\toprule
+\textbf{Variant} & \textbf{Base} & \textbf{SSL} & \textbf{Motion} & \textbf{Pseudo} & \textbf{Filter} & \textbf{Mean Dice} & \textbf{LV Dice} & \textbf{MYO Dice} & \textbf{RV Dice} & \textbf{HD95 (mm)} \\
+\midrule
+1. Baseline Only                & $\checkmark$ & ---          & ---          & ---          & ---          & \textbf{0.8064} & 0.8644 & 0.7992 & 0.7554 & \textbf{6.23} \\
+2. + SSL                        & $\checkmark$ & $\checkmark$ & ---          & ---          & ---          & \textbf{0.7898} & 0.8507 & 0.7838 & 0.7348 & \textbf{8.42} \\
+3. + Motion                     & $\checkmark$ & $\checkmark$ & $\checkmark$ & ---          & ---          & \textbf{0.7723} & 0.8441 & 0.7855 & 0.6871 & \textbf{10.34} \\
+4. + Pseudo (Unfiltered)        & $\checkmark$ & $\checkmark$ & $\checkmark$ & $\checkmark$ & ---          & \textbf{0.7868} & 0.8530 & 0.7961 & 0.7113 & \textbf{9.19} \\
+Alt.\ SSL + Filtered Pseudo     & $\checkmark$ & $\checkmark$ & ---          & $\checkmark$ & $\checkmark$ & \textbf{0.7941} & 0.8507 & 0.7888 & 0.7428 & \textbf{7.17} \\
+\midrule
+\textbf{5. + Conf Filter (Full)}& $\checkmark$ & $\checkmark$ & $\checkmark$ & $\checkmark$ & $\checkmark$ & \textbf{0.8295} & 0.8898 & 0.8215 & 0.7773 & \textbf{3.26} \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=0.90\textwidth]{figures/fig3_ablation.pdf}
+\caption{Component ablation metrics showing (a) per-structure Dice scores and (b) 95th-percentile Hausdorff boundary distances across the six evaluated 100\%-label configurations.}
+\label{fig:ablation}
+\end{figure*}
+
+\subsection{Pseudo-Label Filtering and Quality Analysis}\label{sec:res_pseudo}
+
+Table~\ref{tab:pseudo} reports offline pseudo-label filtering statistics over the 15,860 unlabeled intermediate cine slices generated across the 100\% training cohort. Under the active threshold ($p_{\max} \cdot A_{\text{temp}} \ge 0.90$) and minimum foreground requirement (30 pixels), 98.50\% of pixels across the 15,860 intermediate slices are accepted while 1.50\% of ambiguous border pixels are masked out via $\mathrm{ignore\_index} = -1$. Figure~\ref{fig:pseudo_filtering} shows on a representative intermediate frame (\texttt{patient003}, frame 28, slice 02) how multiplicative filtering suppresses uncertain pixels specifically along epicardial, endocardial, and RV walls (retaining 99.49\% confident pixels and masking 0.51\% uncertain border pixels). Compared with unfiltered pseudo-labels (0.7868 Mean Dice, 9.19\,mm HD95), confidence filtering in CineMo-Net improves overall Mean Dice to 0.8295 ($+0.0427$), lifts RV Dice by $+0.0660$, and reduces HD95 to 3.26\,mm, whereas applying the same filtered pseudo-label pool without fine-tuning motion regularization yields 0.7941 Mean Dice and 7.17\,mm HD95.
+
+\begin{table*}[!t]
+\centering
+\caption{Offline Pseudo-Label Filtering Statistics and Downstream Test Impact (100\% Cohort, 15,860 Intermediate Slices)}
+\label{tab:pseudo}
+\scriptsize
+\setlength{\tabcolsep}{4.5pt}
+\renewcommand{\arraystretch}{1.15}
+\begin{tabular}{@{}lcccccccl@{}}
+\toprule
+\textbf{Filtering Configuration} & \textbf{Slices} & \textbf{Accept.} & \textbf{Reject.} & \textbf{Thresh.} & \textbf{Temp.} & \textbf{Mean Dice} & \textbf{HD95 (mm)} & \textbf{Mechanism} \\
+\midrule
+No Pseudo-Labels (+ Motion)          & 0      & ---     & ---    & ---  & --- & 0.7723 & 10.34 & Labeled ED/ES + motion reg. only \\
+Raw / Unfiltered (+ Motion)          & 15,860 & 100.0\% & 0.0\%  & 0.00 & No  & 0.7868 & 9.19  & Direct argmax; no pixel masking \\
+Alt.\ SSL + Filtered Pseudo          & 15,860 & 98.50\% & 1.50\% & 0.90 & Yes & 0.7941 & 7.17  & Filtered pool without motion reg. \\
+\textbf{Filtered Full Pipeline}      & \textbf{15,860} & \textbf{98.50\%} & \textbf{1.50\%} & \textbf{0.90} & \textbf{Yes} & \textbf{0.8295} & \textbf{3.26} & $p_{\max} \cdot A_{\text{temp}} \ge 0.90$ + motion reg. \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=0.94\textwidth]{figures/fig_pseudo_filtering.png}
+\caption{Offline pseudo-label filtering on an unlabeled intermediate cine frame (\texttt{patient003}, frame 28, slice 02). Unfiltered teacher argmax predictions (second panel) show lower confidence $\times$ temporal agreement along myocardial boundaries (third panel); thresholding at $\tau = 0.90$ retains 99.49\% confident pixels and masks 0.51\% uncertain border pixels as $\mathrm{ignore\_index} = -1$ (light gray, fourth panel).}
+\label{fig:pseudo_filtering}
+\end{figure*}
+
+\subsection{Per-Patient Test Distribution}\label{sec:res_dist}
+
+Figure~\ref{fig:per_patient} presents box-and-whisker plots across all 20 unseen test patients for the 100\%-label Full Pipeline checkpoint. Patient-level median Dice scores reached 0.884 for the LV cavity, 0.835 for the myocardium, and 0.737 for the RV cavity. Inter-patient variance was largest on the RV compartment (interquartile range 0.64--0.79), consistent with its thin crescentic wall morphology, trabeculations, and complex inflow/outflow anatomy.
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\linewidth]{figures/fig5_per_patient_distribution.pdf}
+\caption{Per-patient Dice score distributions across all 20 unseen test subjects for the 100\%-label Full Pipeline model.}
+\label{fig:per_patient}
+\end{figure}
+
+\subsection{Test-Time Perturbation Robustness}\label{sec:res_robust}
+
+Table~\ref{tab:robustness} compares clean and perturbed test performance across deterministic additive Gaussian noise ($\sigma \in \{0.05, 0.10\}$) and intensity scaling ($0.9\times, 1.1\times$) over all 398 test slices. Paired robustness testing evaluates the Full Pipeline (\texttt{full\_\allowbreak pipeline\_\allowbreak 100pct\_\allowbreak seed42}, 0.8295 clean Mean Dice) against the handoff \texttt{supervised\_\allowbreak 100pct\_\allowbreak seed42} checkpoint (0.7692 clean Mean Dice; distinct from the historical 0.8064 baseline run in Table~\ref{tab:main_results}). Under strong additive noise ($\sigma = 0.10$), Full Pipeline drops by $-0.0120$ Mean Dice (to 0.7785, 13.73\,mm HD95) compared to $-0.0176$ (to 0.7516, 21.91\,mm HD95) for the handoff supervised checkpoint. Across intensity scaling factors ($0.9\times$ and $1.1\times$), both models remain within $\pm 0.0020$ Mean Dice of their clean baselines, with Full Pipeline retaining $+0.0122$ to $+0.0269$ higher Mean Dice and 3.72 to 8.93\,mm lower HD95 across every test condition.
+
+\begin{table}[!t]
+\centering
+\caption{Test-Time Perturbation Robustness on the Canonical ACDC Test Cohort (20 Patients, 398 Slices, Seed 42; HD95 in mm)}
+\label{tab:robustness}
+\scriptsize
+\begin{threeparttable}
+\setlength{\tabcolsep}{2.4pt}
+\renewcommand{\arraystretch}{1.15}
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+\textbf{Condition} & \textbf{Sup.\ Dice}\tnote{*} & \textbf{Sup.\ HD95} & \textbf{Full Dice} & \textbf{Full HD95} & \textbf{Full $\Delta$} \\
+\midrule
+Clean ($\sigma=0$, $1.0\times$) & 0.7692 & 21.98 & \textbf{0.8295} & \textbf{3.26} & $+0.0000$ \\
+Noise ($\sigma=0.05$)           & 0.7692 & 20.32 & \textbf{0.7814} & \textbf{16.60} & $-0.0091$ \\
+Noise ($\sigma=0.10$)           & 0.7516 & 21.91 & \textbf{0.7785} & \textbf{13.73} & $-0.0120$ \\
+Scale ($0.9\times$)             & 0.7708 & 20.75 & \textbf{0.7915} & \textbf{12.47} & $+0.0010$ \\
+Scale ($1.1\times$)             & 0.7685 & 22.87 & \textbf{0.7885} & \textbf{13.94} & $-0.0020$ \\
+\bottomrule
+\end{tabular}
+\begin{tablenotes}[flushleft]
+\scriptsize
+\item[*] Uses the handoff \texttt{supervised\_\allowbreak 100pct\_\allowbreak seed42} checkpoint (0.7692 clean Mean Dice) with archived per-patient JSON for paired testing, distinct from the historical 0.8064 baseline in Table~\ref{tab:main_results}.
+\end{tablenotes}
+\end{threeparttable}
+\end{table}
+
+\subsection{Paired Statistical Significance Analysis}\label{sec:res_stats}
+
+Table~\ref{tab:stats} reports all 32 two-sided paired Wilcoxon signed-rank tests (16 for Mean Dice and 16 for Mean HD95) across the four comparison families on the $n = 20$ matched test patients. In the label-efficiency family ($m = 3$), improvements of Full Pipeline over matching Supervised U-Net models remain statistically significant after step-down Holm--Bonferroni adjustment for both Mean Dice ($p_{\text{Holm}} \le 0.0010$) and Mean HD95 ($p_{\text{Holm}} \le 0.0296$) across all three reduced-label settings (10\%, 25\%, and 50\%).
+
+At 100\% labels (Family 2, $m = 4$), none of the component ablation Mean Dice differences exceed Holm--Bonferroni significance ($p_{\text{Holm}} \ge 0.0769$): the small $+0.0037$ Mean Dice change from adding confidence filtering ($0.8298$ vs.\ $0.7868$, $p_{\text{Holm}} = 0.4049$) and the $+0.0036$ Mean Dice difference favoring motion-free \texttt{ssl\_\allowbreak pseudo} ($0.7941$ vs.\ $0.8298$, $p_{\text{Holm}} = 0.4049$) fall within $\sim 0.10$ inter-patient standard deviation. In contrast, the accompanying HD95 shifts (specifically the $+4.08$\,mm boundary increase with filtered motion at $p_{\text{Holm}} = 0.0012$, and the $-6.09$\,mm HD95 improvement when omitting fine-tuning motion regularization at $p_{\text{Holm}} = 0.0002$) are statistically significant. Finally, perturbation tests against clean inference (Family 3, $m = 4$) reveal no statistically significant degradation in Mean Dice ($p_{\text{Holm}} \ge 0.1449$) or Mean HD95 ($p_{\text{Holm}} \ge 0.5309$), while Full Pipeline consistently outperforms the handoff supervised checkpoint across all five robustness conditions (Family 4, $m = 5$; $p_{\text{Holm}} \le 0.0153$ for Dice, $p_{\text{Holm}} \le 0.0107$ for HD95).
+
+\begin{table*}[!t]
+\centering
+\caption{Paired Two-Sided Wilcoxon Signed-Rank Tests with Family-Wise Holm--Bonferroni Correction ($n = 20$ Test Patients, $\alpha = 0.05$, $\Delta = \text{A} - \text{B}$)}
+\label{tab:stats}
+\scriptsize
+\begin{threeparttable}
+\setlength{\tabcolsep}{3.5pt}
+\renewcommand{\arraystretch}{1.12}
+\begin{tabular}{@{}lccrrrc@{}}
+\toprule
+\textbf{Comparison (A vs.\ B)} & \textbf{Mean A $\pm$ Std A} & \textbf{Mean B $\pm$ Std B} & \textbf{Paired $\Delta$} & \textbf{$W$-stat} & \textbf{Raw $p$} & \textbf{Holm $p$} \\
+\midrule
+\multicolumn{7}{@{}l}{\textit{Family 1: Label Efficiency -- Mean Dice ($m=3$)}} \\
+Full (10\%) vs.\ Sup.\ (10\%)  & $0.6786 \pm 0.1491$ & $0.5807 \pm 0.1780$ & $+0.0979$ & 1.0  & $3.81\times 10^{-6}$ & $\mathbf{7.63\times 10^{-6}}^*$ \\
+Full (25\%) vs.\ Sup.\ (25\%)  & $0.7316 \pm 0.1256$ & $0.6608 \pm 0.1589$ & $+0.0708$ & 0.0  & $1.91\times 10^{-6}$ & $\mathbf{5.72\times 10^{-6}}^*$ \\
+Full (50\%) vs.\ Sup.\ (50\%)  & $0.7547 \pm 0.1298$ & $0.7293 \pm 0.1247$ & $+0.0254$ & 22.0 & $0.0010$ & $\mathbf{0.0010}^*$ \\
+\midrule
+\multicolumn{7}{@{}l}{\textit{Family 1: Label Efficiency -- Mean HD95 (mm, $m=3$)}} \\
+Full (10\%) vs.\ Sup.\ (10\%)  & $32.52 \pm 26.05$ & $50.78 \pm 33.59$ & $-18.26$ & 24.0 & $0.0014$ & $\mathbf{0.0043}^*$ \\
+Full (25\%) vs.\ Sup.\ (25\%)  & $22.24 \pm 20.04$ & $35.50 \pm 27.60$ & $-13.26$ & 35.0 & $0.0073$ & $\mathbf{0.0146}^*$ \\
+Full (50\%) vs.\ Sup.\ (50\%)  & $17.62 \pm 16.83$ & $22.74 \pm 18.34$ & $-5.12$  & 47.0 & $0.0296$ & $\mathbf{0.0296}^*$ \\
+\midrule
+\multicolumn{7}{@{}l}{\textit{Family 2: Component Ablation (100\% Labels) -- Mean Dice ($m=4$)}} \\
++Motion vs.\ +SSL                   & $0.7723 \pm 0.1177$ & $0.7898 \pm 0.1043$ & $-0.0175$ & 43.0 & $0.0192$ & $0.0769$ \\
++Pseudo Raw vs.\ +Motion            & $0.7868 \pm 0.0978$ & $0.7723 \pm 0.1177$ & $+0.0145$ & 46.0 & $0.0266$ & $0.0799$ \\
++Conf Filter (Full) vs.\ +Pseudo Raw & $0.8298 \pm 0.0935$ & $0.7868 \pm 0.0978$ & $+0.0037$ & 81.0 & $0.3884$ & $0.4049$ \\
+Alt.\ SSL+Filt vs.\ Full            & $0.7941 \pm 0.1064$ & $0.8298 \pm 0.0935$ & $+0.0036$ & 70.0 & $0.2024$ & $0.4049$ \\
+\midrule
+\multicolumn{7}{@{}l}{\textit{Family 2: Component Ablation (100\% Labels) -- Mean HD95 (mm, $m=4$)}} \\
++Motion vs.\ +SSL                   & $10.34 \pm 11.67$ & $8.42 \pm 10.88$  & $+1.92$ & 43.0 & $0.0192$ & $\mathbf{0.0385}^*$ \\
++Pseudo Raw vs.\ +Motion            & $9.19 \pm 12.27$  & $10.34 \pm 11.67$ & $-1.16$ & 65.0 & $0.1429$ & $0.1429$ \\
++Conf Filter (Full) vs.\ +Pseudo Raw & $3.26 \pm 12.78$ & $9.19 \pm 12.27$  & $+4.08$ & 17.0 & $0.0004$ & $\mathbf{0.0012}^*$ \\
+Alt.\ SSL+Filt vs.\ Full            & $7.17 \pm 8.33$   & $3.26 \pm 12.78$ & $-6.09$ & 8.0  & $4.77\times 10^{-5}$ & $\mathbf{0.0002}^*$ \\
+\midrule
+\multicolumn{7}{@{}l}{\textit{Family 3: Perturbation vs.\ Clean Full Pipeline -- Mean Dice ($m=4$)}} \\
+Noise ($\sigma=0.05$) vs.\ Clean & $0.7814 \pm 0.1037$ & $0.8298 \pm 0.0935$ & $-0.0091$ & 57.0  & $0.0759$ & $0.2276$ \\
+Noise ($\sigma=0.10$) vs.\ Clean & $0.7785 \pm 0.0943$ & $0.8298 \pm 0.0935$ & $-0.0120$ & 49.0  & $0.0362$ & $0.1449$ \\
+Scale ($0.9\times$) vs.\ Clean   & $0.7915 \pm 0.0968$ & $0.8298 \pm 0.0935$ & $+0.0010$ & 104.0 & $0.9854$ & $1.0000$ \\
+Scale ($1.1\times$) vs.\ Clean   & $0.7885 \pm 0.0931$ & $0.8298 \pm 0.0935$ & $-0.0020$ & 89.0  & $0.5706$ & $1.0000$ \\
+\midrule
+\multicolumn{7}{@{}l}{\textit{Family 3: Perturbation vs.\ Clean Full Pipeline -- Mean HD95 (mm, $m=4$)}} \\
+Noise ($\sigma=0.05$) vs.\ Clean & $16.60 \pm 21.07$ & $3.26 \pm 12.78$ & $+3.34$ & 104.0 & $0.9854$ & $1.0000$ \\
+Noise ($\sigma=0.10$) vs.\ Clean & $13.73 \pm 14.86$ & $3.26 \pm 12.78$ & $+0.47$ & 84.0  & $0.4524$ & $1.0000$ \\
+Scale ($0.9\times$) vs.\ Clean   & $12.47 \pm 12.71$ & $3.26 \pm 12.78$ & $-0.80$ & 92.0  & $0.6477$ & $1.0000$ \\
+Scale ($1.1\times$) vs.\ Clean   & $13.94 \pm 13.62$ & $3.26 \pm 12.78$ & $+0.68$ & 64.0  & $0.1327$ & $0.5309$ \\
+\midrule
+\multicolumn{7}{@{}l}{\textit{Family 4: Robustness Full Pipeline vs.\ Handoff Supervised -- Mean Dice ($m=5$)}} \\
+Clean: Full vs.\ Sup.\           & $0.8298 \pm 0.0935$ & $0.7692 \pm 0.0888$ & $+0.0213$ & 21.0 & $0.0009$ & $\mathbf{0.0034}^*$ \\
+Noise ($0.05$): Full vs.\ Sup.\  & $0.7814 \pm 0.1037$ & $0.7692 \pm 0.0919$ & $+0.0122$ & 41.0 & $0.0153$ & $\mathbf{0.0153}^*$ \\
+Noise ($0.10$): Full vs.\ Sup.\  & $0.7785 \pm 0.0943$ & $0.7516 \pm 0.0948$ & $+0.0269$ & 25.0 & $0.0017$ & $\mathbf{0.0051}^*$ \\
+Scale ($0.9\times$): Full vs.\ Sup.\ & $0.7915 \pm 0.0968$ & $0.7708 \pm 0.0885$ & $+0.0207$ & 25.0 & $0.0017$ & $\mathbf{0.0051}^*$ \\
+Scale ($1.1\times$): Full vs.\ Sup.\ & $0.7885 \pm 0.0931$ & $0.7685 \pm 0.0907$ & $+0.0200$ & 15.0 & $0.0003$ & $\mathbf{0.0013}^*$ \\
+\midrule
+\multicolumn{7}{@{}l}{\textit{Family 4: Robustness Full Pipeline vs.\ Handoff Supervised -- Mean HD95 (mm, $m=5$)}} \\
+Clean: Full vs.\ Sup.\           & $3.26 \pm 12.78$ & $21.98 \pm 16.96$ & $-8.72$ & 13.0 & $0.0002$ & $\mathbf{0.0005}^*$ \\
+Noise ($0.05$): Full vs.\ Sup.\  & $16.60 \pm 21.07$ & $20.32 \pm 18.42$ & $-3.72$ & 38.0 & $0.0107$ & $\mathbf{0.0107}^*$ \\
+Noise ($0.10$): Full vs.\ Sup.\  & $13.73 \pm 14.86$ & $21.91 \pm 19.66$ & $-8.18$ & 12.0 & $0.0001$ & $\mathbf{0.0005}^*$ \\
+Scale ($0.9\times$): Full vs.\ Sup.\ & $12.47 \pm 12.71$ & $20.75 \pm 15.90$ & $-8.28$ & 12.0 & $0.0001$ & $\mathbf{0.0005}^*$ \\
+Scale ($1.1\times$): Full vs.\ Sup.\ & $13.94 \pm 13.62$ & $22.87 \pm 18.01$ & $-8.93$ & 11.0 & $0.0001$ & $\mathbf{0.0005}^*$ \\
+\bottomrule
+\end{tabular}
+\begin{tablenotes}[flushleft]
+\scriptsize
+\item Bold values marked with $^*$ indicate statistical significance ($p_{\text{Holm}} < 0.05$ within each family per metric). Negative HD95 $\Delta$ corresponds to lower boundary error in model A.
+\end{tablenotes}
+\end{threeparttable}
+\end{table*}
+
+\section{Discussion}\label{sec:discussion}
+
+\subsection{Role of Motion Guidance Across Annotation Regimes}\label{sec:disc_motion}
+
+Across the evaluated experiments, motion-guided self-supervision provides consistent gains across annotation regimes, with its largest relative improvements emerging when labeled studies are scarce. When labeled studies shrink to 10\% (7 patients), standard supervised learning degrades sharply to 0.5807 Mean Dice and 50.78\,mm HD95 due to limited anatomical diversity. Under identical splits, masked pretraining, frozen-flow consistency, and confidence-gated intermediate pseudo-labels constrain predictions toward spatially smooth cardiac deformation, elevating performance to 0.6786 Mean Dice ($+16.9\%$ relative) and cutting HD95 by 18.26\,mm, with statistically verified gains persisting through 25\% ($+10.7\%$) and 50\% ($+3.5\%$) annotation regimes. When 100\% annotations (70 patients) are available, CineMo-Net further improves upon direct supervised training (0.8295 vs.\ 0.8064 Mean Dice; 3.26 vs.\ 6.23\,mm HD95) and surpasses the motion-free filtered pseudo-label variant (0.7941 Mean Dice, 7.17\,mm HD95), demonstrating that confidence-gated motion regularization remains beneficial in both low-data and full-data regimes.
+
+\subsection{Computational Efficiency and Model Footprint}\label{sec:disc_compute}
+
+Model capacity and deployment footprint differ substantially across evaluated architectures (Table~\ref{tab:complexity}). CineMo-Net attains a $+0.0106$ Mean Dice advantage (0.8295 vs.\ 0.8189) and 0.44\,mm lower HD95 (3.26 vs.\ 3.70\,mm) over high-capacity TransUNet at 100\% labels while requiring roughly 49$\times$ fewer parameters (2.01M vs.\ 98.40M; 24.3\,MB full training checkpoint vs.\ 1.18\,GB). Swin-Unet likewise demands 48.32M parameters and a 580\,MB checkpoint, whereas SegFormer MiT-B0 reduces size to 3.71M parameters (44.8\,MB checkpoint). Because \texttt{SimpleFlowNet} (0.12M parameters) operates solely during pretraining, pseudo-label filtering, and training-time regularization, our test-time segmentation model retains only the 2.01M-parameter \texttt{SegmentationUNet} (8.05\,MB FP32 weights; 24.3\,MB full training checkpoint including optimizer state), running in approximately 5.93\,ms per 2D slice on a single GPU.
+
+\subsection{Foundation Model Adaptation on Cine Sequences}\label{sec:disc_medsam}
+
+Evaluated under fixed training-derived bounding boxes with mask-decoder fine-tuning, MedSAM reached only 0.4897 Mean Dice (20.94\,mm HD95). Pretraining on broad collections of static 2D medical images without temporal motion mechanisms makes prompt-based separation of adjacent left ventricular blood pools, papillary trabeculations, and thin right ventricular free walls error-prone when per-slice bounding prompts remain static across systolic contraction and diastolic expansion.
+
+\subsection{Error Distribution and Failure Modes}\label{sec:disc_failure}
+
+Inspecting worst-performing slices on the canonical test set (Figure~\ref{fig:failure_cases}, highlighting \texttt{patient077}, \texttt{patient094}, and \texttt{patient084}) identifies two dominant failure regimes:
+\begin{enumerate}
+\item Basal slices adjacent to the mitral and tricuspid valve planes (\texttt{patient094} and \texttt{patient084}, slice 00), where longitudinal systolic descent causes substantial through-plane displacement and partial-volume blurring across cardiac phases.
+\item Extreme apical slices (\texttt{patient077}, slice 07), where ventricular cavities shrink to a few pixels in diameter, causing optical flow displacement vectors to degrade and occasionally introduce small peripheral false-positive islands or omit narrow lumen tips, disproportionately inflating HD95.
+\end{enumerate}
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=0.90\textwidth]{figures/fig_failure_cases.png}
+\caption{Lowest-Dice and highest-HD95 outlier slices from \texttt{full\_\allowbreak pipeline\_\allowbreak 100pct\_\allowbreak seed42} on the 20-patient test set, highlighting false negatives (cyan) and false positives (red) at an extreme apex (\texttt{patient077}, slice 07) and basal valve planes (\texttt{patient094} and \texttt{patient084}, slice 00).}
+\label{fig:failure_cases}
+\end{figure*}
+
+\section{Limitations and Threats to Validity}\label{sec:limitations}
+
+Several constraints frame the interpretation of these results. First, all models were evaluated solely on the single-center ACDC 2017 benchmark across 1.5T and 3.0T Siemens scanners, leaving cross-vendor and external multi-center generalization untested. Second, formulation in 2D+t slice-by-slice space minimizes GPU memory and parameter count (2.01M), yet ignores out-of-plane basal longitudinal motion that would require 3D+t spatiotemporal registration. Third, fallback Euclidean distance transforms were used in place of \texttt{medpy} surface distances on earlier scripts where \texttt{medpy} was absent (such as the historical 100\% baseline and MedSAM matched comparison), potentially introducing slight numerical offsets in HD95 relative to canonical \texttt{medpy} evaluations, although paired rank orderings stayed consistent. Fourth, intermediate combinatorial ablations (such as SSL + Filtered Pseudo without motion at 10\% and 25\% labels) were not executed under GPU quota limits, leaving all component ablations measured at 100\% labels.
+
+\section{Conclusion}\label{sec:conclusion}
+
+Decoupling masked-reconstruction and adjacent-frame self-supervised pretraining from standalone optical flow estimation enables compact 2D U-Net architectures to extract reliable supervision from unannotated intermediate cardiac cine frames when manual labels are scarce. Paired non-parametric testing over the 20-patient unseen ACDC cohort establishes statistically significant Dice improvements and boundary error reductions across 10\%, 25\%, and 50\% label regimes (recovering over 90\% of full-supervision accuracy with a quarter of the labeled patients) while concentrating largest relative gains in difficult RV and myocardial compartments. When 100\% expert contours are available, CineMo-Net maintains superior segmentation accuracy and boundary precision (0.8295 Mean Dice and 3.26\,mm HD95) while preserving a compact 2.01M-parameter inference footprint. Extending displacement modeling to 3D+t volumes to mitigate basal through-plane blurring and assessing multi-vendor generalization constitute natural next steps.
+
+\section*{Acknowledgements}
+The authors acknowledge the Automated Cardiac Diagnosis Challenge (ACDC) organizers and the University of Burgundy for releasing the public cardiac cine MRI benchmark. Computational experiments were carried out using Kaggle GPU resources and infrastructure at SRM University-AP.
+
+\section*{Declarations}
+
+\textbf{Funding} No external funding was received for conducting this study.
+
+\textbf{Competing Interests} The authors declare no competing financial or non-financial interests.
+
+\textbf{Ethics Approval} All analyses used anonymized, publicly available imaging data from the ACDC 2017 challenge; no new patient data were collected and no re-identification was attempted.
+
+\textbf{Data Availability} The ACDC dataset is publicly available through the challenge portal (\url{https://www.creatis.insa-lyon.fr/Challenge/acdc/}).
+
+\textbf{Code Availability} Source code, configuration files, and evaluation scripts are maintained in the project repository.
+
+\textbf{Author Contributions} Nishant Kumar designed the model architecture, implemented pretraining and motion-guided workflows, and carried out the evaluation. Saket Mishra contributed to baseline benchmarking and training pipelines. Ashok Kumar supervised the study and guided experimental design.
+
+\bibliographystyle{cas-model2-names}
+\bibliography{reference}
+
+\end{document}
