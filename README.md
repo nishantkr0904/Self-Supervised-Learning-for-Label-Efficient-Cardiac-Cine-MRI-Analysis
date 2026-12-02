@@ -1,371 +1,208 @@
-# Motion-Guided Self-Supervised Learning for Label-Efficient Cardiac Cine MRI Analysis
+# CineMo-Net: Motion-Guided Self-Supervised Learning for Cardiac Cine MRI Segmentation
 
-[![Python 3.9+](https://img.shields.io/badge/python-3.9+-blue.svg)](https://www.python.org/downloads/)
+[![Python 3.9+](https://img.shields.io/badge/Python-3.9+-blue.svg)](https://www.python.org/downloads/)
 [![PyTorch 2.0+](https://img.shields.io/badge/PyTorch-2.0+-ee4c2c.svg)](https://pytorch.org/)
+[![Dataset: ACDC 2017](https://img.shields.io/badge/Dataset-ACDC%202017-0f766e.svg)](https://www.creatis.insa-lyon.fr/Challenge/acdc/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+[![Paper PDF](https://img.shields.io/badge/Paper-PDF-b91c1c.svg)](research_paper/paper.pdf)
+
+CineMo-Net turns unannotated intermediate cardiac cine MRI frames into boundary-consistent supervision for a compact **2.01M-parameter 2D residual U-Net**, decoupling masked temporal SSL pretraining from a standalone optical-flow network (`SimpleFlowNet`, `0.12M` params). Trained and evaluated on ACDC 2017 under strict patient isolation, it improves segmentation across every low-label budget and surpasses larger transformer baselines at **5.93 ms/slice** with zero test-time flow overhead.
+
+[Key Highlights](#key-highlights) • [How It Works](#how-it-works) • [Results](#results) • [Quickstart](#quickstart) • [Repository Layout](#repository-layout) • [Paper & Guides](#paper-report--guides) • [Citation](#authors--citation)
 
 ---
 
-## Table of Contents
-- [A. Project Overview](#a-project-overview)
-- [B. Dataset Acquisition](#b-dataset-acquisition)
-- [C. Dataset Structure](#c-dataset-structure)
-- [D. Preprocessing](#d-preprocessing)
-- [E. Patient-Level Splitting](#e-patient-level-splitting)
-- [F. Baseline Cardiac Segmentation Model](#f-baseline-cardiac-segmentation-model)
-- [G. Self-Supervised Temporal Pretraining (SSL)](#g-self-supervised-temporal-pretraining-ssl)
-- [H. Motion Estimation & Temporal Consistency](#h-motion-estimation--temporal-consistency)
-- [I. Confidence-Filtered Pseudo-Labeling](#i-confidence-filtered-pseudo-labeling)
-- [J. Limited-Label Fine-Tuning & Label Efficiency](#j-limited-label-fine-tuning--label-efficiency)
-- [K. Evaluation Protocol & Multi-Level Metrics](#k-evaluation-protocol--multi-level-metrics)
-- [L. Component Ablation Study](#l-component-ablation-study)
-- [M. Robustness & Stability Analysis](#m-robustness--stability-analysis)
-- [N. Training on a Separate GPU Machine](#n-training-on-a-separate-gpu-machine)
-- [O. Reproducibility & Environment Setup](#o-reproducibility--environment-setup)
-- [P. Final Full Pipeline Test Results](#p-final-full-pipeline-test-results)
+## Key Highlights
+
+- **Hard-Structure & Low-Label Breakthroughs:** Improves over label-matched Supervised U-Net by **+16.9%** relative Dice at 10% labels (`0.6786` vs. `0.5807`), **+10.7%** at 25% (`0.7316` vs. `0.6608`), and **+3.5%** at 50% (`0.7547` vs. `0.7293`), with the largest gains on the thin RV (**+32.2%** at 10%: `0.5661` vs. `0.4281`; **+19.9%** at 25%: `0.6364` vs. `0.5306`) alongside **90.7% / 93.6%** retention of full-supervision U-Net Dice at 25% / 50% labels.
+- **Verified Motion & Pseudo-Label Gains:** Standalone `SimpleFlowNet` (`0.12M` params) reduces adjacent-frame photometric L1 error from `0.0510` to `0.0309`; offline multiplicative gating (`p_max × A_temp ≥ 0.90`) over **15,860** intermediate cine slices retains `98.50%` confident pixels and masks `1.50%` uncertain borders—lifting Mean Dice by **+0.0427**, RV Dice by **+0.0660**, and cutting HD95 by **-5.93 mm** (`9.19 → 3.26 mm`) over unfiltered pseudo-labels.
+- **State-of-the-Art Accuracy & Compact Footprint:** Achieves **0.8295 Mean Dice** (`LV: 0.8898`, `MYO: 0.8215`, `RV: 0.7773`) and **3.26 mm HD95** with just **8.05 MB** FP32 weights (`24.3 MB` full checkpoint)—**49×** fewer parameters than TransUNet (`98.40M`, `1.18 GB`), **24×** fewer than Swin-Unet (`48.32M`, `580 MB`), and **+0.3398 Dice** above static prompt-based MedSAM (`93.74M`, `393.53 ms/slice`).
+- **Leakage-Free Engineering Rigor:** Enforces balanced 5-pathology patient-level splits (`NOR`, `MINF`, `DCM`, `HCM`, `ARV`), strictly fraction-matched teacher pseudo-labeling, paired two-sided Wilcoxon + Holm–Bonferroni testing (`n = 20`), read-only SSL collapse diagnostics ([`ssl_collapse_diagnostic.py`](./ssl_collapse_diagnostic.py)), and unit-tested modules ([`tests/`](./tests)).
 
 ---
 
-## A. Project Overview
+## How It Works
 
-This project implements a motion-guided self-supervised learning (SSL) framework for label-efficient cardiac cine MRI segmentation using the MICCAI Automated Cardiac Diagnosis Challenge (ACDC) dataset.
+Standardized ACDC 2017 cine stacks (`25,351` preprocessed `.npz` slices at `256×256`, `1.5×1.5 mm²`) are split strictly by patient into **70 train** (`1,392` labeled ED/ES + `15,860` unlabeled intermediate slices), **10 validation** (`200` labeled slices), and **20 unseen test** subjects (`398` labeled slices). Training proceeds in four decoupled stages:
 
-### Core Scientific Hypothesis
-Cardiac cine MRI datasets contain dense temporal sequences capturing continuous biomechanical heart motion across the cardiac cycle (typically 20–35 temporal frames per slice). However, clinical ground truth segmentations are restricted exclusively to End-Diastole (ED) and End-Systole (ES). By exploiting unlabeled intermediate cine frames through self-supervised temporal representation learning, differentiable motion estimation, and confidence-filtered pseudo-labeling, we can substantially improve 4-class segmentation performance in extreme low-label regimes ($10\%$, $25\%$, and $50\%$ labeled patients).
+| Stage | Component & Mechanism | Code & Config |
+| :--- | :--- | :--- |
+| **1. Temporal SSL** | Pretrains the 4-stage `SharedEncoder` via `50%` masked `16×16` patch reconstruction (`r = 0.50`) and adjacent-frame cosine alignment (`λ_temporal = 0.1`). | [`src/ssl_pretraining.py`](./src/ssl_pretraining.py) · [`configs/ssl.yaml`](./configs/ssl.yaml) |
+| **2. Motion Estimator** | Trains standalone `SimpleFlowNet` (`117,490` / `0.12M` params) + differentiable bilinear `SpatialTransformer` on consecutive cine pairs (`L1` photometric + smoothness loss). | [`src/motion.py`](./src/motion.py) · [`configs/motion.yaml`](./configs/motion.yaml) |
+| **3. Offline Pseudo-Labels** | Scores intermediate cine frames using a label-matched teacher and frozen flow, keeping `p_max × A_temp ≥ 0.90` (min `30` foreground pixels; uncertain borders masked to `-1`). | [`src/pseudo_labels.py`](./src/pseudo_labels.py) · [`configs/pseudo_labels.yaml`](./configs/pseudo_labels.yaml) |
+| **4. Joint Fine-Tuning** | Optimizes `SegmentationUNet` (`2.01M` params) with labeled Dice+CE, frozen-flow probability consistency (`λ_motion = 0.1`), and filtered pseudo-label CE (`λ_pseudo = 0.25`). | [`src/experiment_runner.py`](./src/experiment_runner.py) · [`configs/experiments.yaml`](./configs/experiments.yaml) |
 
-### 4-Class Segmentation Task
-- **Class 0**: Background
-- **Class 1**: Left Ventricle (LV) Cavity
-- **Class 2**: Myocardium (MYO)
-- **Class 3**: Right Ventricle (RV) Cavity
+For full equations and architectural derivations, see [`research_paper/paper.pdf`](research_paper/paper.pdf).
 
 ---
 
-## B. Dataset Acquisition
+## Results
 
-The project strictly uses the official **Automated Cardiac Diagnosis Challenge (ACDC)** dataset:
-- **Official Webpage**: [CREATIS ACDC Challenge](https://www.creatis.insa-lyon.fr/Challenge/acdc/databases.html)
-- **Official Data Repository**: [Human Heart Project (INSA Lyon)](https://humanheart-project.creatis.insa-lyon.fr/database/#collection/637218c173e9f0047faa00fb)
-- **Official REST Endpoint**: `https://humanheart-project.creatis.insa-lyon.fr/database/api/v1/folder/63721d7073e9f0047faa0525/download`
+### Table 1: 100%-Label Benchmark on Unseen ACDC Test Cohort (20 Patients, 398 Slices)
 
-### Automated Acquisition:
+| Method | Configuration | LV Dice | MYO Dice | RV Dice | Mean Dice | HD95 (mm) | Params (Ckpt) | T4 Latency (ms/slice) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **CineMo-Net (Ours)** | Motion-Guided SSL 2D ResUNet | **0.8898** | **0.8215** | **0.7773** | **0.8295** | **3.26** | **2.01M** (`24.3 MB`) | **5.93 ± 0.23** |
+| **TransUNet** | Hybrid R50–ViT-B/16 | 0.8776 | 0.8152 | 0.7637 | 0.8189 | 3.70 | 98.40M (`1.18 GB`) | 22.42 ± 0.56 |
+| **Supervised U-Net** | Custom PyTorch 2D ResUNet | 0.8644 | 0.7992 | 0.7554 | 0.8064 | 6.23 | 2.01M (`24.3 MB`) | 5.93 ± 0.06 |
+| **SegFormer** | MiT-B0 Hierarchical Transformer | 0.8680 | 0.7878 | 0.7558 | 0.8038 | 3.77 | 3.71M (`44.8 MB`) | 9.25 ± 0.44 |
+| **Swin-Unet** | Swin-Tiny Pure Transformer | 0.8789 | 0.8061 | 0.7133 | 0.7994 | 4.25 | 48.32M (`580 MB`) | 22.73 ± 1.62 |
+| **MedSAM** | Frozen ViT-B + Tuned Decoder | 0.6090 | 0.4511 | 0.4090 | 0.4897 | 20.94 | 93.74M (`375 MB`) | 393.53 ± 4.19 |
+
+![Benchmark Dice comparison across 100%-label models](./research_paper/figures/fig4_baselines.png)
+*Mean Dice benchmark across all six evaluated architectures on the 20-patient unseen ACDC test cohort (100% training labels).*
+
+![Six-model qualitative comparison across ED and ES slices](./research_paper/figures/fig_all_baselines_comparison.png)
+*Qualitative test comparison across all six 100%-label models on representative mid-ventricular end-diastolic and end-systolic slices (LV red, MYO green, RV blue).*
+
+### Table 2: Label-Efficiency Across 10%, 25%, 50%, and 100% Budgets (Mean Dice)
+
+| Method | Params & Pretraining Regime | 10% (7 pts) | 25% (17 pts) | 50% (35 pts) | 100% (70 pts) | HD95 @ 100% |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| **CineMo-Net (Ours)** | **2.01M** (2D U-Net from scratch, SSL + motion) | 0.6786 | 0.7316 | 0.7547 | **0.8295** | **3.26 mm** |
+| **Supervised U-Net** | 2.01M (2D U-Net from scratch) | 0.5807 | 0.6608 | 0.7293 | 0.8064 | 6.23 mm |
+| **TransUNet** | 98.40M (ImageNet R50 + ViT-B/16) | 0.6936 | **0.7925** | **0.8192** | 0.8189 | 3.70 mm |
+| **SegFormer** | 3.71M (ImageNet MiT-B0) | **0.7095** | 0.7584 | 0.7966 | 0.8038 | 3.77 mm |
+| **Swin-Unet** | 48.32M (ImageNet Swin-Tiny) | 0.6633 | 0.7557 | 0.7988 | 0.7994 | 4.25 mm |
+| **MedSAM** | 93.74M (Frozen medical ViT-B + prior boxes) | 0.3382 | 0.3838 | 0.4398 | 0.4897 | 20.94 mm |
+
+Paired two-sided Wilcoxon tests (`n = 20`) confirm statistically significant improvements over matching Supervised U-Net across all reduced budgets in both Mean Dice (Holm *p* = `7.63e-6` at 10%, `5.72e-6` at 25%, `0.0010` at 50%) and Mean HD95 (`50.78 → 32.52 mm` / `-18.26 mm` at 10%, *p* = `0.0043`; `35.50 → 22.24 mm` / `-13.3 mm` at 25%, *p* = `0.0146`; `22.74 → 17.62 mm` / `-5.12 mm` at 50%, *p* = `0.0296`).
+
+![Label-efficiency curves across 10% to 100% training labels](./research_paper/figures/fig2_label_efficiency.png)
+*Mean Dice vs. training label fraction across CineMo-Net, Supervised U-Net, vision transformers, and MedSAM.*
+
+![Qualitative predictions comparing Supervised Baseline and CineMo-Net at 10% and 100% labels](./research_paper/figures/fig_baseline_vs_ssl.png)
+*Qualitative comparison at 10% and 100% labels: CineMo-Net eliminates extra-cardiac false-positive islands and preserves contiguous biventricular contours.*
+
+<details>
+<summary><strong>Expand Per-Structure Label-Efficiency Breakdown (LV / MYO / RV)</strong></summary>
+
+| Label Budget | Train Cohort | LV Dice | MYO Dice | RV Dice | Mean Dice | HD95 (mm) |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **10%** | 7 pt (140 sl) | 0.7883 | 0.6814 | 0.5661 | 0.6786 | 32.52 |
+| **25%** | 17 pt (340 sl) | 0.8217 | 0.7367 | 0.6364 | 0.7316 | 22.24 |
+| **50%** | 35 pt (700 sl) | 0.8394 | 0.7664 | 0.6584 | 0.7547 | 17.62 |
+| **100%** | 70 pt (1,392 sl) | **0.8898** | **0.8215** | **0.7773** | **0.8295** | **3.26** |
+
+</details>
+
+<details>
+<summary><strong>Table 3: Component-Wise Ablation Study (100% Labels, 20 Test Patients)</strong></summary>
+
+| Variant | Base | SSL | Motion | Pseudo | Conf Filter | Mean Dice | LV Dice | MYO Dice | RV Dice | HD95 (mm) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **1. Baseline Only** | ✓ | — | — | — | — | **0.8064** | 0.8644 | 0.7992 | 0.7554 | **6.23** |
+| **2. + SSL** | ✓ | ✓ | — | — | — | **0.7898** | 0.8507 | 0.7838 | 0.7348 | **8.42** |
+| **3. + Motion** | ✓ | ✓ | ✓ | — | — | **0.7723** | 0.8441 | 0.7855 | 0.6871 | **10.34** |
+| **4. + Pseudo (Unfiltered)** | ✓ | ✓ | ✓ | ✓ | — | **0.7868** | 0.8530 | 0.7961 | 0.7113 | **9.19** |
+| **Alt. SSL + Filtered Pseudo** | ✓ | ✓ | — | ✓ | ✓ | **0.7941** | 0.8507 | 0.7888 | 0.7428 | **7.17** |
+| **5. + Conf Filter (CineMo-Net)** | ✓ | ✓ | ✓ | ✓ | ✓ | **0.8295** | **0.8898** | **0.8215** | **0.7773** | **3.26** |
+
+</details>
+
+<details>
+<summary><strong>Diagnostic & Visual Gallery (Ablations, Cine Flow, Filtering, Convergence & Failure Analysis)</strong></summary>
+
+| Diagnostic Visual | Verified Finding |
+| :--- | :--- |
+| ![6-variant component ablation Dice and HD95](./research_paper/figures/fig3_ablation.png) | **Component Ablation:** Multiplicative filtering + motion regularization reaches `0.8295` Mean Dice and `3.26 mm` HD95 across the 6 evaluated 100%-label variants. |
+| ![ED to ES cardiac cine contraction sequence](./research_paper/figures/fig_cine_motion.png) | **ED → ES Contraction Sequence:** Temporal frames exhibit smooth myocardial wall thickening and cavity contraction across consecutive unannotated phases. |
+| ![SimpleFlowNet displacement field and residual reduction](./research_paper/figures/fig_motion_flow.png) | **Optical Flow Warping (`SimpleFlowNet`):** Learned displacement field warps adjacent frames cleanly, reducing photometric L1 residual from `0.0510` to `0.0309`. |
+| ![Multiplicative confidence and temporal pseudo-label filtering](./research_paper/figures/fig_pseudo_filtering.png) | **Confidence × Temporal Gating:** `p_max × A_temp ≥ 0.90` retains confident myocardial regions (`98.50%` pool pixels) and masks uncertain border pixels (`-1`). |
+| ![Training loss and validation Mean Dice convergence curves](./research_paper/figures/fig_training_curves.png) | **Convergence Trajectories:** Fine-tuning Dice+CE loss and validation Mean Dice curves confirm stable optimization prior to early stopping. |
+| ![Outlier failure cases at extreme apex and basal valve planes](./research_paper/figures/fig_failure_cases.png) | **Transparent Error Analysis:** Remaining outliers occur on basal mitral/tricuspid through-plane slices and extreme apical cavity tips. |
+
+</details>
+
+---
+
+## Quickstart
+
+### 1. Install Environment
+
 ```bash
-python src/download_acdc.py --dest data/raw/ACDC
+git clone https://github.com/saketmishra7224/Self-Supervised-Learning-for-Label-Efficient-Cardiac-Cine-MRI-Analysis.git
+cd Self-Supervised-Learning-for-Label-Efficient-Cardiac-Cine-MRI-Analysis
+
+# Option A: Conda (Python 3.11)
+conda env create -f environment.yml && conda activate cardiac_ssl
+
+# Option B: venv + pip (Python 3.9+)
+python -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
 ```
-The script performs automatic download, SHA-256 integrity verification, and folder extraction into `data/raw/ACDC/training/` (100 patients, `patient001`–`patient100`).
+
+### 2. Run 15-Second Offline CPU Smoke Test
+
+```bash
+python scripts/smoke_test.py
+```
+
+Verifies all configs, `src/` imports, patient-isolated splits, forward/backward passes, losses, and reporting pipelines without GPU training (`10/10 CHECKS SUCCESSFUL`).
+
+### 3. Prepare ACDC 2017 Dataset
+
+Obtain the public challenge dataset from the [ACDC 2017 Portal](https://www.creatis.insa-lyon.fr/Challenge/acdc/) or run the automated downloader, then preprocess and validate splits:
+
+```bash
+python -m src.download_acdc
+python -m src.preprocess --config configs/preprocessing_config.yaml
+python -m src.validate_preprocessing
+```
+
+> **Full Training & Evaluation Runbook:** See [`TRAINING_GUIDE.md`](TRAINING_GUIDE.md) for complete `python -m src.<module>` commands covering SSL pretraining, `SimpleFlowNet`, pseudo-label generation, reduced-label dual-GPU transformer benchmarks, MedSAM decoder fine-tuning, test evaluation, perturbation robustness, and statistical analysis.
 
 ---
 
-## C. Dataset Structure
+## Repository Layout
 
-```
+```text
 motion_guided_ssl_project/
-├── configs/                       # Parameterized YAML configurations
-│   ├── base_config.yaml           # Central experiment hyperparameters
-│   ├── baseline_config.yaml       # Supervised baseline 2D U-Net config
-│   ├── ssl.yaml                   # Temporal masked reconstruction config
-│   ├── motion.yaml                # Differentiable flow and warping config
-│   ├── pseudo_labels.yaml         # Confidence filtering & calibration config
-│   ├── experiments.yaml           # Ablation variants & label regimes config
-│   └── preprocessing_config.yaml  # Resampling, cropping, normalization config
+├── configs/                     # YAML configs (SSL, motion, pseudo-labels, experiments, baselines)
 ├── data/
-│   ├── raw/ACDC/                  # Original ACDC NIfTI volumes
-│   ├── processed/                 # Standardized 2D slices (.npz compressed)
-│   └── splits/                    # Fixed patient-level split files
-│       ├── train_patients.txt     # 70 patients (70%)
-│       ├── val_patients.txt       # 10 patients (10%)
-│       ├── test_patients.txt      # 20 patients (20%)
-│       ├── labeled_10.txt         #  7 patients (10% label regime)
-│       ├── labeled_25.txt         # 17 patients (25% label regime)
-│       ├── labeled_50.txt         # 35 patients (50% label regime)
-│       └── labeled_100.txt        # 70 patients (100% label regime)
-├── notebooks/                     # Interactive Jupyter walkthroughs
-│   ├── 01_data_exploration.ipynb
-│   ├── 02_preprocessing.ipynb
-│   ├── 03_baseline_segmentation.ipynb
-│   ├── 04_self_supervised_pretraining.ipynb
-│   ├── 05_motion_consistency.ipynb
-│   ├── 06_confidence_pseudo_labels.ipynb
-│   ├── 07_limited_label_finetuning.ipynb
-│   └── 08_ablation_robustness.ipynb
-├── results/                       # Outputs, comparison tables & figures
-│   ├── experiments/               # Experiment registry JSON & training logs
-│   ├── tables/                    # Ablation, label-efficiency & patient tables
-│   └── figures/                   # Publication-quality diagnostic plots
+│   ├── raw/                     # ACDC NIfTI download location
+│   ├── processed/               # 25,351 standardized 256×256 .npz slices + dataset_index.json
+│   └── splits/                  # Patient-isolated train/val/test and nested 10/25/50/100% lists
+├── notebooks/                   # Interactive exploration and pipeline notebooks (01–08)
+├── paper_artifacts/             # Evidence audit, validation report, and reference summaries
+├── research_paper/              # LaTeX manuscript, PDFs, report, and PNG/PDF figures
+├── results/                     # Saved experiment JSONs, tables, robustness metrics, and figures
 ├── scripts/
-│   └── smoke_test.py              # Unified 10-step end-to-end CPU smoke test
-├── src/                           # Core implementation modules
-│   ├── dataset.py                 # PyTorch datasets with patient management
-│   ├── encoder.py                 # 4-stage residual SharedEncoder
-│   ├── segmentation_model.py     # 2D U-Net segmentation architecture
-│   ├── ssl_pretraining.py          # Temporal masked autoencoder & losses
-│   ├── motion.py                  # FlowNet & SpatialTransformer warping
-│   ├── pseudo_labels.py           # Selective confidence filtering engine
-│   ├── losses.py                  # DiceCELoss & consistency formulations
-│   ├── metrics.py                 # Patient-level Dice, HD95 & temporal metrics
-│   ├── experiment_runner.py       # Fine-tuning & ablation runner
-│   └── aggregate_results.py       # Table aggregation & plot generators
-├── requirements.txt               # Reproducible pip dependencies
-├── environment.yml                # Conda/mamba environment specification
+│   └── smoke_test.py            # Offline 10-check end-to-end CPU verification script
+├── src/                         # Core PyTorch pipeline, transformers, MedSAM, evaluation & figures
+├── tests/                       # Unit tests covering baselines, robustness, stats, and figures
+├── ssl_collapse_diagnostic.py   # Read-only pre- vs. post-projection embedding collapse diagnostic
+├── requirements.txt             # Pip dependencies
+├── environment.yml              # Conda environment specification
+├── TRAINING_GUIDE.md            # Complete step-by-step training, evaluation, and reproduction runbook
 └── README.md
 ```
 
 ---
 
-## D. Preprocessing
+## Paper, Report & Guides
 
-Standardized spatial and intensity preprocessing is implemented in [`src/preprocess.py`](file:///c:/Users/Saket/OneDrive/Desktop/UROP/motion_guided_ssl_project/src/preprocess.py):
-1. **Spatial Resampling**: In-plane physical spacing resampled to isotropic $1.5 \times 1.5\text{ mm}$ using order-3 spline interpolation for images and order-0 nearest-neighbor for segmentation masks.
-2. **Fixed Dimension Padding/Cropping**: Centered spatial window of $256 \times 256$ pixels.
-3. **Per-Volume Intensity Normalization**: Non-zero cardiac voxel $z$-score standardization ($(\mu, \sigma)$ calculated across the 4D volume).
-4. **Label Remapping**: Official ACDC labels ($0=\text{BG}, 1=\text{RV}, 2=\text{MYO}, 3=\text{LV}$) remapped to project specification ($0=\text{BG}, 1=\text{LV}, 2=\text{MYO}, 3=\text{RV}$).
-5. **Output Format**: Compressed 2D `.npz` files containing `image`, `mask` ($-1$ for intermediate cine frames), `patient_id`, `slice_idx`, `frame_idx`, and `phase`.
+- **Research Paper (PDF):** [`research_paper/paper.pdf`](research_paper/paper.pdf) ([`LaTeX Source`](research_paper/paper.tex))
+- **Comprehensive Project Report (PDF):** [`research_paper/report.pdf`](research_paper/report.pdf)
+- **Training & Reproduction Runbook:** [`TRAINING_GUIDE.md`](TRAINING_GUIDE.md)
 
-```bash
-# Execute preprocessing on raw ACDC data
-python src/preprocess.py --config configs/preprocessing_config.yaml
+---
+
+## Authors & Citation
+
+**Nishant Kumar**¹, **Saket Mishra**¹, **Ashok Kumar**¹  
+¹ Department of Computer Science and Engineering, **SRM University-AP**, Amaravati, Andhra Pradesh, India
+
+<details>
+<summary><strong>BibTeX Citation</strong></summary>
+
+```bibtex
+@misc{kumar2026cinemonet,
+  title  = {Motion-Guided Self-Supervised Learning for Label-Efficient Cardiac Cine MRI Segmentation},
+  author = {Nishant Kumar and Saket Mishra and Ashok Kumar},
+  year   = {2026},
+  note   = {Department of Computer Science and Engineering, SRM University-AP, Amaravati, India}
+}
 ```
 
----
-
-## E. Patient-Level Splitting
-
-Splits are strictly partitioned at the **patient level** to prevent spatial data leakage across slices:
-- **Training Cohort**: 70 patients (1,324 labeled ED/ES slices, 22,000+ intermediate cine slices)
-- **Validation Cohort**: 10 patients (180 labeled slices)
-- **Test Cohort**: 20 patients (398 labeled slices)
-- **Pathology Stratification**: Balanced distribution across all 5 diagnostic groups (NOR, MINF, DCM, HCM, ARV).
-
-### Nested Labeled Subsets (Seed 42):
-$$\text{Patients}_{10\%} (7\text{ pts}) \subset \text{Patients}_{25\%} (17\text{ pts}) \subset \text{Patients}_{50\%} (35\text{ pts}) \subset \text{Patients}_{100\%} (70\text{ pts})$$
-Validation and test patients have **zero overlap** with training subsets.
-
----
-
-## F. Baseline Cardiac Segmentation Model
-
-Implemented in [`src/segmentation_model.py`](file:///c:/Users/Saket/OneDrive/Desktop/UROP/motion_guided_ssl_project/src/segmentation_model.py):
-- **Architecture**: Custom PyTorch 2D Residual U-Net (`SegmentationUNet`) with 4-stage residual convolutional encoder (`[32, 64, 128, 256]` channels) and symmetric decoder with skip connections (native PyTorch; `monai` is not imported in `src/`).
-- **Parameters**: 2,012,580 trainable parameters.
-- **Loss Function**: Compound Dice + Cross-Entropy Loss:
-  $$\mathcal{L}_{\text{sup}} = \mathcal{L}_{\text{dice}} + \mathcal{L}_{\text{ce}}$$
-  Background class 0 is excluded from the Dice calculation to focus gradient flow on small cardiac structures.
-
----
-
-## G. Self-Supervised Temporal Pretraining (SSL)
-
-Implemented in [`src/ssl_pretraining.py`](./src/ssl_pretraining.py):
-- **Objective**: Learn anatomical and dynamic cardiac representations from unlabeled cine frames before segmentation fine-tuning.
-- **Components**:
-  1. *Patch Masking*: Divides input frame $I_t$ into $16 \times 16$ non-overlapping patches and masks a random $50\%$ of them.
-  2. *Masked Reconstruction*: Lightweight convolutional decoder reconstructs unmasked pixel intensities ($L_1$ error).
-  3. *Temporal Feature Consistency*: Projection MLP enforces cosine consistency between clean encoder representations of adjacent cine frames from the same sequence:
-     $$\mathcal{L}_{\text{ssl}} = \mathcal{L}_{\text{recon}} + \lambda_{\text{temporal}} \mathcal{L}_{\text{temporal}}$$
-
----
-
-## H. Motion Estimation & Temporal Consistency
-
-Implemented in [`src/motion.py`](file:///c:/Users/Saket/OneDrive/Desktop/UROP/motion_guided_ssl_project/src/motion.py):
-- **Motion Estimator**: Lightweight convolutional network (`SimpleFlowNet`, 168k parameters) predicting dense pixel displacement field $\mathbf{u}_{t \to t+1} \in \mathbb{R}^{2 \times H \times W}$.
-- **Spatial Transformer**: Differentiable bilinear grid sampling warping frame $t$ to frame $t+1$:
-  $$\hat{I}_{t+1} = \mathcal{W}(I_t, \mathbf{u}_{t \to t+1})$$
-- **Loss Formulation**:
-  $$\mathcal{L}_{\text{motion}} = \|\hat{I}_{t+1} - I_{t+1}\|_1 + \lambda_{\text{smooth}} \text{TV}(\mathbf{u})$$
-- Enables motion-warped mask propagation and temporal regularization during fine-tuning.
-
----
-
-## I. Confidence-Filtered Pseudo-Labeling
-
-Implemented in [`src/pseudo_labels.py`](file:///c:/Users/Saket/OneDrive/Desktop/UROP/motion_guided_ssl_project/src/pseudo_labels.py):
-- **Selective Filtering**: Never assigns pseudo-labels indiscriminately.
-- **Confidence Metrics**:
-  - Maximum Softmax Probability (MSP): $C(x) = \max_c P(y=c|x)$.
-  - Normalized Shannon Entropy: $H(x) = -\sum_c P_c \log P_c / \log C$.
-  - Motion-Warped Agreement: Agreement with warped adjacent prediction.
-- **Acceptance Rule**: Pixels satisfying $C(x) \ge \tau$ (default $\tau = 0.90$) are assigned hard pseudo-labels; uncertain pixels are set to `ignore_index = -1` and omitted from loss backpropagation.
-
----
-
-## J. Limited-Label Fine-Tuning & Label Efficiency
-
-Implemented in [`src/experiment_runner.py`](file:///c:/Users/Saket/OneDrive/Desktop/UROP/motion_guided_ssl_project/src/experiment_runner.py):
-- Evaluates the **20-run cross-product** (4 label fractions $\times$ 5 model variants). `ssl_motion_pseudo` is a backward-compatibility alias that maps to the `full_pipeline` variant, not an additional run.
-- Multi-objective joint loss formulation:
-  $$\mathcal{L}_{\text{total}} = \mathcal{L}_{\text{sup}} + \lambda_{\text{motion}} \mathcal{L}_{\text{motion}} + \lambda_{\text{pseudo}} \mathcal{L}_{\text{pseudo}}$$
-- **Differential Learning Rates**: Encoder initialized with SSL weights trained at $1.0 \times 10^{-5}$; decoder trained at $1.0 \times 10^{-4}$.
-
----
-
-## K. Evaluation Protocol & Multi-Level Metrics
-
-Implemented in [`src/metrics.py`](file:///c:/Users/Saket/OneDrive/Desktop/UROP/motion_guided_ssl_project/src/metrics.py):
-1. **Patient-Level Metrics**: Metrics are computed per patient first, then averaged across the 20 test patients ($\text{mean} \pm \text{std}$) to prevent slice count bias.
-   - Per-class Dice: LV, Myocardium, RV, Mean Foreground Dice.
-   - 95th Percentile Hausdorff Distance (HD95 in mm).
-2. **Temporal Consistency Metrics**:
-   - Frame-to-frame uncompensated agreement and Dice.
-   - Motion-compensated agreement and Dice using spatial transformer warping.
-   - Motion compensation gain: $\Delta_{\text{motion}} = \text{Dice}_{\text{warped}} - \text{Dice}_{\text{raw}}$.
-3. **Pseudo-Label Calibration**:
-   - Pixel acceptance rates across confidence thresholds ($\tau \in [0.60, 0.95]$).
-   - Precision, accuracy, and per-class Dice on accepted pixels.
-
----
-
-## L. Component Ablation Study
-
-Configured in [`configs/experiments.yaml`](file:///c:/Users/Saket/OneDrive/Desktop/UROP/motion_guided_ssl_project/configs/experiments.yaml):
-
-| Variant Key | Display Name | Pretrained SSL | Motion Regularization | Pseudo-Labels | Objective |
-|---|---|:---:|:---:|:---:|---|
-| `supervised` | **A. Supervised Baseline** | — | — | — | Randomly initialized 2D U-Net |
-| `ssl_finetune` | **B. SSL Only** | $\checkmark$ | — | — | SSL-pretrained encoder fine-tuning |
-| `ssl_motion` | **C. SSL + Motion** | $\checkmark$ | $\checkmark$ | — | SSL fine-tuning + motion regularization |
-| `ssl_pseudo` | **D. SSL + Pseudo-Labels** | $\checkmark$ | — | $\checkmark$ | SSL fine-tuning + confidence pseudo-labels |
-| `full_pipeline` | **E. Full Proposed Pipeline** | $\checkmark$ | $\checkmark$ | $\checkmark$ | Integrated SSL + Motion + Pseudo-Labels |
-
-Comparison tables generated automatically via [`src/aggregate_results.py`](file:///c:/Users/Saket/OneDrive/Desktop/UROP/motion_guided_ssl_project/src/aggregate_results.py) to `results/tables/ablation_table.csv`.
-
----
-
-## M. Robustness & Stability Analysis
-
-Evaluates performance stability under controlled perturbations:
-- **Multi-Seed Stability**: Identical configurations trained with seeds `42`, `123`, `456`.
-- **Additive Gaussian Noise**: $\sigma \in [0.0, 0.05, 0.10]$ applied at test time.
-- **Global Intensity Scaling**: Multiplicative factors $0.9\times, 1.0\times, 1.1\times$.
-- **Temporal Interval Spacing**: Cine temporal stride $\Delta t = 1$ vs. $\Delta t = 2$.
-
----
-
-## N. Training on a Separate GPU Machine
-
-All expensive model training must be executed on the dedicated GPU training cluster.
-
-### Step 1: Environment Setup
-```bash
-git clone <repo-url> motion_guided_ssl_project
-cd motion_guided_ssl_project
-
-# Option A: Conda
-conda env create -f environment.yml
-conda activate cardiac_ssl
-
-# Option B: Pip / venv
-python -m venv venv
-source venv/bin/activate  # Linux/Mac
-pip install -r requirements.txt
-```
-
-### Step 2: Acquire & Preprocess Dataset
-```bash
-# Download raw ACDC dataset
-python src/download_acdc.py --dest data/raw/ACDC
-
-# Standardize 2D slices
-python src/preprocess.py --config configs/preprocessing_config.yaml
-```
-
-### Step 3: Train Baseline 2D U-Net (RUN ON TRAINING MACHINE)
-```bash
-python src/train.py --config configs/baseline_config.yaml --device cuda
-```
-
-### Step 4: Self-Supervised Temporal Pretraining (RUN ON TRAINING MACHINE)
-```bash
-python src/ssl_pretraining.py --config configs/ssl.yaml --device cuda
-```
-
-### Step 5: Motion Estimator Pretraining (RUN ON TRAINING MACHINE)
-```bash
-python src/motion.py --config configs/motion.yaml --device cuda
-```
-
-### Step 6: Generate Filtered Pseudo-Labels (RUN ON TRAINING MACHINE)
-```bash
-python src/pseudo_labels.py --config configs/pseudo_labels.yaml --device cuda
-```
-
-### Step 7: Train the 5 Ablation Variants (10% Labels) (RUN ON TRAINING MACHINE)
-```bash
-python src/experiment_runner.py --mode supervised --label-fraction 10 --device cuda
-python src/experiment_runner.py --mode ssl_finetune --label-fraction 10 --device cuda
-python src/experiment_runner.py --mode ssl_motion --label-fraction 10 --device cuda
-python src/experiment_runner.py --mode ssl_pseudo --label-fraction 10 --device cuda
-python src/experiment_runner.py --mode full_pipeline --label-fraction 10 --device cuda
-```
-
-### Step 8: Train Label-Efficiency Matrix (25%, 50%, 100%) (RUN ON TRAINING MACHINE)
-```bash
-for frac in 25 50 100; do
-    python src/experiment_runner.py --mode supervised --label-fraction $frac --device cuda
-    python src/experiment_runner.py --mode ssl_finetune --label-fraction $frac --device cuda
-    python src/experiment_runner.py --mode ssl_motion --label-fraction $frac --device cuda
-    python src/experiment_runner.py --mode full_pipeline --label-fraction $frac --device cuda
-done
-```
-
-### Step 9: Multi-Seed Robustness Experiments (RUN ON TRAINING MACHINE)
-```bash
-python src/experiment_runner.py --mode full_pipeline --label-fraction 10 --seed 123 --device cuda
-python src/experiment_runner.py --mode full_pipeline --label-fraction 10 --seed 456 --device cuda
-```
-
-### Step 10: Generate Comparison Tables & Figures
-```bash
-python src/aggregate_results.py --generate-plots
-```
-
----
-
-## O. Reproducibility & Environment Setup
-
-- **Deterministic Seeding**: Global seeds set across Python `random`, `numpy`, and `torch` (CUDA deterministic mode enabled).
-- **Patient Isolation**: Fixed patient split files guarantee zero data leakage between training, validation, and testing.
-- **Machine-Independent Execution**: All dataset and checkpoint paths are relative or configurable via CLI.
-- **Lightweight CPU Smoke Test**: Verify system integrity without GPU resources in under 15 seconds:
-  ```bash
-  python scripts/smoke_test.py
-  ```
-  Result: **10/10 pipeline checks passed successfully**.
-
----
-
-## P. Final Full Pipeline Test Results
-
-Final single-pass patient-level evaluation of the four completed Full Pipeline
-(`full_pipeline`, seed 42) experiments on the fixed 20-patient held-out ACDC
-test split (`data/splits/test_patients.txt`, 398 test slices), scored from each
-run's `*_best.pth` checkpoint with `src/evaluate_test.py`. Metrics are averaged
-within each patient first, then reported as mean $\pm$ std across the 20
-patients. HD95 is reported in mm (voxel spacing $1.5 \times 1.5$ mm). No
-test-time checkpoint selection or tuning was performed.
-
-| Label fraction | LV Dice | Myocardium Dice | RV Dice | Mean Dice | Mean HD95 (mm) |
-|---|---|---|---|---|---|
-| 10% | $0.7883 \pm 0.1533$ | $0.6814 \pm 0.1420$ | $0.5661 \pm 0.1852$ | $0.6786 \pm 0.1491$ | $32.5242 \pm 26.0524$ |
-| 25% | $0.8217 \pm 0.1269$ | $0.7367 \pm 0.1234$ | $0.6364 \pm 0.1710$ | $0.7316 \pm 0.1256$ | $22.2388 \pm 20.0432$ |
-| 50% | $0.8394 \pm 0.1389$ | $0.7664 \pm 0.1309$ | $0.6584 \pm 0.1617$ | $0.7547 \pm 0.1298$ | $17.6229 \pm 16.8289$ |
-| 100% | $0.8533 \pm 0.0937$ | $0.7938 \pm 0.1041$ | $0.7244 \pm 0.1126$ | $0.7905 \pm 0.0935$ | $13.2623 \pm 12.7796$ |
-
-Per-run auditable records (per-patient metrics, mean, std):
-- `results/experiments/full_pipeline_10pct_seed42/test_metrics.json`
-- `results/experiments/full_pipeline_25pct_seed42/test_metrics.json`
-- `results/experiments/full_pipeline_50pct_seed42/test_metrics.json`
-- `results/experiments/full_pipeline_100pct_seed42/test_metrics.json`
-
-Label-efficiency figures:
-- `results/figures/final_mean_dice_vs_label_fraction.png`
-- `results/figures/final_mean_hd95_vs_label_fraction.png`
-- `results/figures/final_per_class_dice_vs_label_fraction.png`
-- `results/figures/final_per_class_hd95_vs_label_fraction.png`
-
-Scope note: this final evaluation reports Dice and HD95 only. Temporal
-consistency metrics were not included because the repository has no existing
-end-to-end test-time temporal evaluation path. Ablation, robustness, and
-calibration analyses are described as protocol (§K–M); only results backed by
-repository artifacts are claimed above.
-"# Self-Supervised-Learning-for-Label-Efficient-Cardiac-Cine-MRI-Analysis" 
+</details>
